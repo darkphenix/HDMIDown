@@ -140,12 +140,12 @@ machine par machine :
 
 | | Où | Ce qui se passe |
 |---|---|---|
-| 1 | PC B | la capture démarre (HDMI Capture.app et `tools/keeper.py`) |
-| 2 | PC A | l'émetteur est copié dans `%USERPROFILE%\hdmidown` ; un serveur web local et Edge en plein écran démarrent sur l'écran HDMI |
-| 3 | PC A | le fichier est rendu visible pour l'émetteur (un lien, sans copie) ; `cmd.json` lui dit « envoie ce fichier » |
-| 4 | PC A | l'écran HDMI affiche les images, 10 par seconde |
-| 5 | PC B | le récepteur lit les images, redemande les paquets manquants, vérifie le SHA-256 et écrit le fichier |
-| 6 | PC A | l'écran HDMI repasse au noir ; le lien est supprimé (jamais l'original) |
+| 1 | PC&nbsp;B | la capture démarre (HDMI Capture.app et `tools/keeper.py`) |
+| 2 | PC&nbsp;A | l'émetteur est copié dans `%USERPROFILE%\hdmidown` ; un serveur web local et Edge en plein écran démarrent sur l'écran HDMI |
+| 3 | PC&nbsp;A | le fichier est rendu visible pour l'émetteur (un lien, sans copie) ; `cmd.json` lui dit « envoie ce fichier » |
+| 4 | PC&nbsp;A | l'écran HDMI affiche les images, 10 par seconde |
+| 5 | PC&nbsp;B | le récepteur lit les images, redemande les paquets manquants, vérifie le SHA-256 et écrit le fichier |
+| 6 | PC&nbsp;A | l'écran HDMI repasse au noir ; le lien est supprimé (jamais l'original) |
 
 Pendant le transfert, sur le PC B : **tableau de bord** sur <http://127.0.0.1:8790/>
 (image capturée, état de chaque bande, progression, débit, bruit, carte des paquets)
