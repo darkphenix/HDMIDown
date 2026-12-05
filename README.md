@@ -61,7 +61,6 @@ flowchart LR
     b2 --> b3["fichier reconstitué,<br>identique (SHA-256)"]
   end
   A ==>|"câble HDMI<br>→ carte de capture<br>→ USB"| B
-  B -.->|"paquets manquants<br>(canal retour)"| A
 ```
 
 **Exemple avec un fichier de 210 Mo :**
@@ -84,7 +83,8 @@ flowchart LR
    mesure le niveau de chaque pixel, en déduit les bits, corrige les erreurs, vérifie
    la somme de contrôle et range le paquet à sa place dans le fichier.
 6. **Renvois** (PC B → PC A) : les paquets manqués ou illisibles sont redemandés au
-   PC A, qui les réaffiche.
+   PC A, qui les réaffiche. Ce petit retour d'information ne passe pas par le câble
+   HDMI, qui ne va que dans un sens : voir [Le pilotage du PC A](#le-pilotage-du-pc-a).
 7. **Vérification** (PC B) : l'empreinte SHA-256 du fichier reçu est comparée à celle
    du fichier d'origine.
 
