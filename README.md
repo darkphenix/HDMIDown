@@ -51,7 +51,7 @@ colorée : ce sont les octets du fichier.
 flowchart LR
   subgraph A["PC A · Windows · émetteur"]
     direction TB
-    a1["fichier<br>(ex. 210 Mo)"] --> a2["découpé en paquets de 50 Ko<br>+ code correcteur d'erreurs"]
+    a1["fichier (ex. 210 Mo)"] --> a2["découpé en paquets de 50 Ko<br>+ code correcteur d'erreurs"]
     a2 --> a3["45 paquets par image<br>1920×1080 = 2,25 Mo"]
     a3 --> a4["images affichées en plein écran<br>sur la sortie HDMI, 10 par seconde"]
   end
@@ -60,8 +60,8 @@ flowchart LR
     b1["chaque image capturée<br>est relue pixel par pixel"] --> b2["paquets corrigés<br>et vérifiés"]
     b2 --> b3["fichier reconstitué,<br>identique (SHA-256)"]
   end
-  a4 -->|"câble HDMI → carte de capture → USB"| b1
-  b2 -.->|"paquets manquants<br>(canal retour)"| a4
+  A ==>|"câble HDMI<br>→ carte de capture<br>→ USB"| B
+  B -.->|"paquets manquants<br>(canal retour)"| A
 ```
 
 **Exemple avec un fichier de 210 Mo :**
