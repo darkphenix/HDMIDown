@@ -1,0 +1,236 @@
+#!/usr/bin/env python3
+"""HDMIDown : rapatrie un fichier du PC A vers ce Mac par la sortie HDMI.
+
+  ./hdmidown get 'C:\\chemin\\fichier.ext' [--out DOSSIER] [--profil paire|paire17|couleur|brut|mjpeg] [--set CLÉ=VALEUR]
+  ./hdmidown etat
+  ./hdmidown stop            (émetteur au noir, capture arrêtée)
+
+Le PC A affiche le fichier sous forme d'images (Edge plein écran sur l'écran
+HDMI), la carte d'acquisition les capture, le récepteur les décode. Le canal
+texte de CPC sert à piloter le PC A et à redemander les paquets perdus.
+Tableau de bord en direct : http://127.0.0.1:8790/ pendant un transfert.
+"""
+import argparse, hashlib, json, os, socket, subprocess, sys, time, urllib.request, urllib.error
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+RECV = os.path.join(ROOT, 'recv', 'target', 'release', 'hdmirecv')
+CPC = os.path.join(os.path.dirname(ROOT), 'CPC')
+HUB = 'http://127.0.0.1:8777'
+# PC A : nom de la cible CPC (par défaut la première du hub) et dossier de l'émetteur
+# (par défaut %USERPROFILE%\hdmidown) ; réglables par HDMIDOWN_TARGET et HDMIDOWN_REMOTE.
+TARGET = os.environ.get('HDMIDOWN_TARGET')
+REMOTE = os.environ.get('HDMIDOWN_REMOTE')
+SENDER_FILES = ['codec.js', 'gpu.js', 'send.html', 'worker.js', 'start.ps1']
+
+# Profils mesurés sur la carte UGREEN 25854 (USB 2.0) :
+#   paire : (défaut) capture non compressée 1080p à 10 i/s ; chaque paire de pixels porte
+#           18 bits : Y sur 32 niveaux (30…225) pour chacun des deux pixels, Cb et Cr sur
+#           16 niveaux, boîte de chroma recentrée selon la luminance affichée pour rester
+#           dans la gamme RGB, octets brouillés, RS 246/254 → 22,5 Mo/s
+#   paire17 : même chose avec Y sur 23 niveaux (45…210), 17 bits/paire → 21,2 Mo/s
+#   couleur : capture non compressée 1080p à 10 i/s, Y sur 16 niveaux (70…185, filtre
+#           précompensé) + Cb et Cr sur 16 niveaux par paire de pixels (BT.709,
+#           ±37 / ±43,5 : la plage de Y resserrée laisse la place à la couleur), RS 246/254
+#           → 20,0 Mo/s
+#   brut  : capture non compressée 1080p à 10 i/s, 32 niveaux de gris par pixel
+#           (filtre de la carte précompensé), RS 245/253 → 12,5 Mo/s
+#   mjpeg : capture MJPEG 60 i/s (≈ 30 i/s sur ces images), noir/blanc → 5,3 Mo/s
+PROFILS = {
+    # Mode paire : index mixte (y0, y1, cb, cr) de 18 bits par paire de pixels, chroma centrée
+    # selon la luminance affichée (Y 30…225 sans écrêtage) ; 22,5 Mo/s mesurés. Image dessinée
+    # par le GPU du PC A (WebGL2, retour au CPU sinon), arrondi RGB choisi parmi les 8 voisins
+    # (smart, poids de la chroma smartw=3 : −8 % de décisions fausses).
+    'paire': dict(mode='yuvs', fps=10, c=1, b=0, r=24, nsym=8, m=2, hold=6, hz=60, lo=30, hi=225, pre=[1.445, -0.224],
+                  ly=32, lcb=16, lcr=16, acb=37, acr=43.5, smart=True, smartw=3),
+    # Même chose en 17 bits (Ly 23, Y 45…210) : 21,2 Mo/s, plus de marge sur Y.
+    'paire17': dict(mode='yuvs', fps=10, c=1, b=0, r=24, nsym=8, m=2, hold=6, hz=60, lo=45, hi=210, pre=[1.445, -0.224],
+                    ly=23, lcb=16, lcr=16, acb=37, acr=43.5, smart=True, smartw=3),
+    # 4 bits de Y par pixel + 4+4 bits de chroma par paire : 20,0 Mo/s.
+    'couleur': dict(mode='yuvs', fps=10, c=1, b=4, r=24, nsym=8, m=2, hold=6, hz=60, lo=70, hi=185, pre=[1.445, -0.224],
+                    bcb=4, bcr=4, acb=37, acr=43.5),
+    'brut': dict(mode='yuvs', fps=10, c=1, b=5, r=24, nsym=8, m=2, hold=6, hz=60, lo=4, hi=246, pre=[1.445, -0.224]),
+    'mjpeg': dict(mode='420v', fps=60, c=1, b=1, r=24, nsym=32, m=2, hold=2, hz=60, lo=0, hi=255, pre=None),
+}
+
+
+def agent(op, **p):
+    p.update(op=op, target=TARGET)
+    req = urllib.request.Request(HUB + '/agent', data=json.dumps(p).encode())
+    try:
+        r = json.load(urllib.request.urlopen(req, timeout=300))
+    except urllib.error.HTTPError as e:
+        r = json.loads(e.read().decode() or '{}')
+    if r.get('ok') is False:
+        sys.exit(f"PC A : {r.get('error') or r}")
+    return r.get('text', '')
+
+
+def ps(script, timeout=60):
+    out = agent('run', command=script, timeout=timeout)
+    lines = out.split('\n')
+    if lines and lines[0].startswith('code de retour') and not lines[0].startswith('code de retour 0'):
+        sys.exit(f"PC A : échec\n{out}")
+    return '\n'.join(lines[1:]).strip()
+
+
+def ensure_hub():
+    try:
+        st = json.load(urllib.request.urlopen(HUB + '/', timeout=3))
+    except Exception:
+        print('hub CPC absent : lancement…')
+        subprocess.Popen([os.path.join(CPC, 'target', 'release', 'cpc'), 'hub', '--config', os.path.join(CPC, 'cpc-mac.json'),
+                          '--headless', '--mode', 'agent'], cwd=CPC, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+        for _ in range(20):
+            time.sleep(0.5)
+            try:
+                st = json.load(urllib.request.urlopen(HUB + '/', timeout=3)); break
+            except Exception:
+                pass
+        else:
+            sys.exit('hub CPC injoignable')
+    global TARGET, REMOTE
+    t = next((x for x in st['targets'] if x.get('name') == TARGET), None) if TARGET else st['targets'][0]
+    if t is None:
+        sys.exit(f"cible {TARGET} inconnue du hub CPC")
+    TARGET = t['name']
+    if not t.get('tty'):
+        sys.exit(f"canal texte du PC A fermé (USB : {t.get('usb')}) : ESP32 branché et session ouverte ?")
+    if not REMOTE:
+        REMOTE = ps('"$env:USERPROFILE\\hdmidown"')
+
+
+def keeper(cmd):
+    s = socket.create_connection(('127.0.0.1', 9100), timeout=60)
+    s.sendall((cmd + '\n').encode())
+    return s.makefile().readline().strip()
+
+
+def ensure_keeper(mode, fps):
+    try:
+        st = keeper('stats')
+    except OSError:
+        print('capture : lancement…')
+        subprocess.Popen([sys.executable, 'keeper.py', '--mode', mode, '--fps', str(fps)], cwd=os.path.join(ROOT, 'tools'),
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        time.sleep(6)
+        st = keeper('stats')
+    if not st.startswith(f'mode {mode} {fps} '):
+        print(f'capture : passage en {mode} {fps} i/s…')
+        keeper(f'mode {mode} {fps}')
+        time.sleep(3)
+    return keeper('stats')
+
+
+def ensure_sender():
+    # Fichiers de l'émetteur à jour (empreintes comparées).
+    local = {f: hashlib.sha256(open(os.path.join(ROOT, 'sender', f), 'rb').read()).hexdigest() for f in SENDER_FILES}
+    remote = ps("$d = \"$env:USERPROFILE\\hdmidown\"; New-Item -ItemType Directory -Force \"$d\\files\" | Out-Null; "
+                + "; ".join(f"if (Test-Path \"$d\\{f}\") {{ '{f} ' + (Get-FileHash -Algorithm SHA256 \"$d\\{f}\").Hash.ToLower() }}" for f in SENDER_FILES))
+    have = dict(l.split(' ', 1) for l in remote.splitlines() if ' ' in l)
+    changed = [f for f in SENDER_FILES if have.get(f) != local[f]]
+    for f in changed:
+        agent('put_file', path=f"{REMOTE}\\{f}", local_path=os.path.join(ROOT, 'sender', f))
+    # Réveil de l'écran (Windows l'éteint sans clavier ni souris ; la page le garde ensuite allumé).
+    ps('Add-Type -Namespace HDM -Name MI -MemberDefinition \'[DllImport("user32.dll")] public static extern void mouse_event(int f, int x, int y, int d, System.IntPtr e);\'; '
+       '[HDM.MI]::mouse_event(1, 1, 0, 0, [IntPtr]::Zero); [HDM.MI]::mouse_event(1, -1, 0, 0, [IntPtr]::Zero)')
+    running = ps("[bool](Get-CimInstance Win32_Process -Filter \"Name='msedge.exe'\" | Where-Object { $_.CommandLine -like '*hdmidown-edge*' })")
+    if changed or running != 'True':
+        print('émetteur : lancement d\'Edge sur l\'écran HDMI…')
+        ps(f'& "{REMOTE}\\start.ps1" -Page send.html', timeout=40)
+        time.sleep(4)
+
+
+def get(a):
+    prof = dict(PROFILS[a.profil])
+    for kv in a.set:  # réglages d'essai : --set ly=32 --set lo=30
+        k, v = kv.split('=', 1)
+        prof[k] = json.loads(v)
+    ensure_hub()
+    print('capture :', ensure_keeper(prof['mode'], prof['fps']))
+    ensure_sender()
+    src = a.chemin
+    name = os.path.basename(src.replace('\\', '/'))
+    info = ps(f"""$s = '{src}'
+if (-not (Test-Path -LiteralPath $s -PathType Leaf)) {{ throw "fichier introuvable : $s" }}
+$l = "$env:USERPROFILE\\hdmidown\\files\\{name}"
+if ((Resolve-Path -LiteralPath $s).Path -ieq $l) {{ 'meme' }}
+else {{
+  if (Test-Path -LiteralPath $l) {{ Remove-Item -LiteralPath $l -Force }}
+  try {{ New-Item -ItemType HardLink -Path $l -Target $s -ErrorAction Stop | Out-Null; 'lien' }} catch {{ Copy-Item -LiteralPath $s $l; 'copie' }}
+}}
+(Get-Item -LiteralPath $s).Length""")
+    kind, size = info.splitlines()[-2:]
+    print(f"PC A : {src} ({int(size) / 1e6:.1f} Mo, {kind})")
+    cmd = {k: prof[k] for k in ('hold', 'hz', 'lo', 'hi', 'pre', 'acb', 'acr', 'shift', 'gpu', 'smart', 'smartw') if k in prof}
+    cmd['file'] = f'files/{name}'
+    tmpl = os.path.join('/tmp', f'hdmidown-cmd-{os.getpid()}.json')
+    json.dump(cmd, open(tmpl, 'w'))
+    os.makedirs(a.out, exist_ok=True)
+    args = [RECV, '--c', str(prof['c']), '--b', str(prof['b']), '--r', str(prof['r']), '--nsym', str(prof['nsym']),
+            '--m', str(prof['m']), '--chroma', f"{prof.get('bcb', 0)},{prof.get('bcr', 0)}", '--eq', 'none', '--out', a.out, '--cmd', tmpl, '--timeout', str(a.timeout), '--linger', '3']
+    if prof.get('ly'):
+        args += ['--pair', f"{prof['ly']},{prof['lcb']},{prof['lcr']}", '--lo', str(prof['lo']), '--hi', str(prof['hi']),
+                 '--ac', f"{prof['acb']},{prof['acr']}", '--pre', ','.join(map(str, prof['pre'] or [0, 0])),
+                 '--shift', '0' if prof.get('shift') is False else '1']
+    args += ['--target', TARGET, '--remote-cmd', f'{REMOTE}\\cmd.json']
+    args += os.environ.get('HDMIDOWN_RECV', '').split()   # options d'essai du récepteur (ex. --test-perte 500)
+    film = None
+    if a.film:   # démonstrateur filmé (tools/film.js) : l'émetteur attend 2 s qu'il soit prêt
+        film = subprocess.Popen(['node', os.path.join(ROOT, 'tools', 'film.js'), os.path.abspath(a.film)])
+        args += ['--start-delay', '2']
+    print('tableau de bord : http://127.0.0.1:8790/ (démonstrateur vertical : /insta)')
+    rc = subprocess.call(args)
+    if kind != 'meme':  # le lien (ou la copie) seulement, jamais l'original
+        ps(f"Remove-Item -LiteralPath \"$env:USERPROFILE\\hdmidown\\files\\{name}\" -Force -ErrorAction SilentlyContinue")
+    os.remove(tmpl)
+    if film:
+        print('film : rendu de la vidéo…')
+        film.wait()
+    sys.exit(rc)
+
+
+def etat(_):
+    try:
+        t = json.load(urllib.request.urlopen(HUB + '/', timeout=3))['targets'][0]
+        print(f"hub CPC : canal texte {'ouvert' if t.get('tty') else 'fermé'}, USB {t.get('usb')}")
+    except Exception:
+        print('hub CPC : absent')
+    try:
+        print('capture :', keeper('stats'))
+    except OSError:
+        print('capture : arrêtée')
+
+
+def stop(_):
+    try:
+        ensure_hub()
+        agent('put_file', path=f"{REMOTE}\\cmd.json", content='{"mode":"idle"}')
+    except SystemExit as e:
+        print(e)
+    try:
+        keeper('quit')
+        print('capture arrêtée (le PC A perd l\'écran HDMI)')
+    except OSError:
+        pass
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest='cmd', required=True)
+    g = sub.add_parser('get', help='rapatrie un fichier du PC A')
+    g.add_argument('chemin', help='chemin du fichier sur le PC A')
+    g.add_argument('--out', default=os.path.expanduser('~/Downloads/hdmidown'))
+    g.add_argument('--profil', choices=PROFILS, default='paire')
+    g.add_argument('--timeout', type=int, default=3600)
+    g.add_argument('--set', action='append', default=[], metavar='CLÉ=VALEUR', help='réglage d\'essai du profil (JSON)')
+    g.add_argument('--film', metavar='VIDEO.mp4', help='filme le démonstrateur (vidéo verticale 1080×1920)')
+    g.set_defaults(f=get)
+    sub.add_parser('etat').set_defaults(f=etat)
+    sub.add_parser('stop').set_defaults(f=stop)
+    a = ap.parse_args()
+    a.f(a)
+
+
+if __name__ == '__main__':
+    main()

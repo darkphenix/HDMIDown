@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="fr"><head><meta charset="utf-8"><title>HDMIDown mire couleur</title>
+<style>
+html,body{margin:0;background:#000;overflow:hidden;cursor:none}
+canvas{position:fixed;left:0;top:0;image-rendering:pixelated}
+</style></head><body><canvas id="c"></canvas><script>
+// Mire fixe de mesure du canal couleur (analyse : tools/chroma.py, même générateur).
+// 9 bandeaux de 120 lignes. Couleur injectée en (Y, Cb, Cr) BT.709 pleine échelle :
+//   R = Y + 1.5748 Cr, G = Y - 0.1873 Cb - 0.4681 Cr, B = Y + 1.8556 Cb.
+// chroma.html?seed=N
+const W = 1920, H = 1080, cv = document.getElementById('c');
+cv.width = W; cv.height = H;
+cv.style.width = (W / devicePixelRatio) + 'px'; cv.style.height = (H / devicePixelRatio) + 'px';
+const ctx = cv.getContext('2d', {alpha: false});
+const seed = Number(new URLSearchParams(location.search).get('seed') || 1);
+
+function fmix(i, s) {
+  let h = (Math.imul(i, 0x9E3779B1) + s) >>> 0;
+  h ^= h >>> 16; h = Math.imul(h, 0x85EBCA6B); h ^= h >>> 13; h = Math.imul(h, 0xC2B2AE35); h ^= h >>> 16;
+  return h >>> 0;
+}
+// [type, Y (nombre ou 'r' aléatoire 64..192), largeur du bloc de chroma (px), amplitude chroma]
+const BANDS = [['rgb'], ['c', 128, 2, 48], ['c', 128, 4, 48], ['c', 'r', 2, 32], ['c', 128, 2, 64],
+               ['c', 128, 1, 48], ['gray'], ['c', 64, 2, 32], ['c', 192, 2, 32]];
+const clamp = (v) => Math.max(0, Math.min(255, Math.round(v)));
+
+const img = ctx.createImageData(W, H), d = img.data;
+for (let b = 0; b < BANDS.length; b++) {
+  const [type, Y0, bw, A] = BANDS[b], s = (seed * 16 + b) >>> 0, y0 = b * 120;
+  for (let y = 0; y < 120; y++) for (let x = 0; x < W; x++) {
+    const p = ((y0 + y) * W + x) * 4, h = fmix(y * W + x, s);
+    let R, G, B;
+    if (type === 'rgb') {
+      R = 32 + (h & 255) % 192; G = 32 + ((h >>> 8) & 255) % 192; B = 32 + ((h >>> 16) & 255) % 192;
+    } else if (type === 'gray') {
+      R = G = B = 32 + (h & 255) % 192;
+    } else {
+      const hc = fmix(y * (W / bw) + Math.floor(x / bw), (s ^ 0x5BD1E995) >>> 0);
+      const cb = (hc & 255) % (2 * A + 1) - A, cr = ((hc >>> 8) & 255) % (2 * A + 1) - A;
+      const Y = Y0 === 'r' ? 64 + h % 129 : Y0;
+      R = clamp(Y + 1.5748 * cr); G = clamp(Y - 0.1873 * cb - 0.4681 * cr); B = clamp(Y + 1.8556 * cb);
+    }
+    d[p] = R; d[p + 1] = G; d[p + 2] = B; d[p + 3] = 255;
+  }
+}
+ctx.putImageData(img, 0, 0);
+if (navigator.wakeLock) navigator.wakeLock.request('screen').catch(() => {});
+</script></body></html>

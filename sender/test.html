@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="fr"><head><meta charset="utf-8"><title>HDMIDown mires</title>
+<style>
+html,body{margin:0;background:#000;overflow:hidden;cursor:none}
+canvas{position:fixed;left:0;top:0;image-rendering:pixelated}
+</style></head><body><canvas id="c"></canvas><script>
+// Mires de mesure du canal HDMI → carte d'acquisition. Pilotée par cmd.json
+// (relu 4 fois par seconde) : {"id": n, "mode": "still"|"anim", "seed": s}.
+// Bandeaux de 120 lignes (voir mires.py côté Mac, même générateur) ;
+// compteur d'image en haut (lignes 0-15) et en bas (1064-1079).
+const W = 1920, H = 1080, cv = document.getElementById('c');
+cv.width = W; cv.height = H;
+cv.style.width = (W / devicePixelRatio) + 'px'; cv.style.height = (H / devicePixelRatio) + 'px';
+const ctx = cv.getContext('2d', {alpha: false});
+
+function fmix(i, seed) {
+  let h = (Math.imul(i, 0x9E3779B1) + seed) >>> 0;
+  h ^= h >>> 16; h = Math.imul(h, 0x85EBCA6B); h ^= h >>> 13; h = Math.imul(h, 0xC2B2AE35); h ^= h >>> 16;
+  return h >>> 0;
+}
+// [type, taille de case, niveaux]
+const BANDS = [['rgb',1,256],['gray',1,2],['gray',1,4],['gray',2,2],['gray',2,4],['gray',4,4],['gray',4,8],['color',4,2],['color',8,4]];
+
+function compose(seed) {
+  const img = ctx.createImageData(W, H), d = img.data;
+  for (let b = 0; b < BANDS.length; b++) {
+    const [type, c, L] = BANDS[b], y0 = b * 120, s = (seed * 16 + b) >>> 0;
+    const cw = W / c;
+    for (let y = y0; y < y0 + 120; y++) for (let x = 0; x < W; x++) {
+      const p = (y * W + x) * 4;
+      if (type === 'rgb') {
+        const h = fmix(y * W + x, s);
+        d[p] = h & 255; d[p+1] = (h >>> 8) & 255; d[p+2] = (h >>> 16) & 255;
+      } else {
+        const ci = ((y - y0) / c | 0) * cw + (x / c | 0), h = fmix(ci, s);
+        if (type === 'gray') { const v = Math.round((h % L) * 255 / (L - 1)); d[p] = d[p+1] = d[p+2] = v; }
+        else { for (let k = 0; k < 3; k++) d[p+k] = Math.round((((h >>> (8 * k)) & 255) % L) * 255 / (L - 1)); }
+      }
+      d[p+3] = 255;
+    }
+  }
+  return img;
+}
+
+function counter(n) {
+  // 24 bits + complément, cases de 16×16, en haut et en bas.
+  for (const y of [0, H - 16]) for (let k = 0; k < 48; k++) {
+    const bit = k < 24 ? (n >>> k) & 1 : 1 - ((n >>> (k - 24)) & 1);
+    ctx.fillStyle = bit ? '#fff' : '#000';
+    ctx.fillRect(k * 16, y, 16, 16);
+  }
+}
+
+let mode = 'still', seed = 1, frames = [], n = 0, lastId = -1;
+function setup(cmd) {
+  mode = cmd.mode || 'still'; seed = cmd.seed || 1;
+  frames = mode === 'anim' ? Array.from({length: 4}, (_, k) => compose(seed + k)) : [compose(seed)];
+  n = 0;
+  if (mode === 'still') { ctx.putImageData(frames[0], 0, 0); counter(0); }
+}
+function tick() {
+  if (mode === 'anim') { n++; ctx.putImageData(frames[n % frames.length], 0, 0); counter(n); }
+  requestAnimationFrame(tick);
+}
+async function poll() {
+  try {
+    const cmd = await (await fetch('cmd.json', {cache: 'no-store'})).json();
+    if (cmd.id !== lastId) { lastId = cmd.id; setup(cmd); }
+  } catch (e) {}
+  setTimeout(poll, 250);
+}
+setup({mode: 'still', seed: 1}); poll(); requestAnimationFrame(tick);
+</script></body></html>

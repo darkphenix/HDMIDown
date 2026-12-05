@@ -1,0 +1,11 @@
+# Compilations
+recv/target/
+build/
+__pycache__/
+*.pyc
+.DS_Store
+# Captures de mesure (images de l'écran du PC A) et enregistrements des films
+data/
+demo/*.enr/
+demo/*.cues.json
+demo/*-sans-musique.mp4

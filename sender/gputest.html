@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="fr"><head><meta charset="utf-8"><title>HDMIDown test GPU</title>
+<style>body{font:14px monospace;background:#111;color:#ddd;margin:8px}canvas{display:none}</style></head><body>
+<pre id="o">…</pre><canvas id="g"></canvas>
+<script src="codec.js"></script><script src="gpu.js"></script>
+<script>
+// Compare le rendu GPU (gpu.js) au rendu processeur (renderStripe) sur une image entière.
+//   gputest.html?ly=32&lo=30&hi=225&smart=0
+const q = new URLSearchParams(location.search), num = (k, d) => q.has(k) ? Number(q.get(k)) : d;
+const say = (t) => { document.getElementById('o').textContent += t + '\n'; };
+document.getElementById('o').textContent = '';
+(async () => {
+  const W = 1920, H = 1080, lo = num('lo', 30), hi = num('hi', 225), pre = [1.445, -0.224], ac = [37, 43.5];
+  const g = HDM.geometry({W, H, c: 1, b: 0, r: 24, nsym: 8, m: 2, ly: num('ly', 32), lcb: 16, lcr: 16});
+  const cv = document.getElementById('g'); cv.width = W; cv.height = H;
+  const R = HDMGPU.renderer(cv, g, {lo, hi, acb: ac[0], acr: ac[1], pre, shift: true, smart: num('smart', 0) === 1});
+  say(`géométrie : ${g.P} bandes, ${g.K} bits/paire, ${g.ncw * g.n} o par bande, texture ${R.TW}×${R.R} par bande`);
+  // Paquets : moitié aléatoires, un plein de zéros, le méta.
+  const buf = new Uint8Array(g.P * R.stride), cpu = new Uint8Array(W * H * 4);
+  let tRS = 0, tCPU = 0;
+  for (let p = 0; p < g.P; p++) {
+    const pl = p === 3 ? new Uint8Array(10) : crypto.getRandomValues(new Uint8Array(Math.min(g.pcap, 65536)));
+    let t = performance.now();
+    const bytes = HDM.buildPacket(g, p === 0 ? 1 : 0, 4242, p, pl);
+    tRS += performance.now() - t; buf.set(bytes, p * R.stride);
+    t = performance.now();
+    const px = HDM.renderStripe(g, bytes, null, pre, ac, {lo, hi, shift: true});
+    tCPU += performance.now() - t;
+    cpu.set(new Uint8Array(px.buffer), p * g.r * W * 4);
+  }
+  R.draw(buf); R.read();                       // chauffe
+  let t = performance.now(); const N = 20;
+  for (let i = 0; i < N; i++) R.draw(buf);
+  const gpu = R.read(); const tGPU = (performance.now() - t) / N;
+  let diff = 0, maxd = 0, n1 = 0;
+  for (let i = 0; i < W * H * 4; i++) { if ((i & 3) === 3) continue; const d = Math.abs(gpu[i] - cpu[i]); if (d) { diff++; if (d === 1) n1++; } if (d > maxd) maxd = d; }
+  say(`Reed-Solomon (processeur) : ${tRS.toFixed(1)} ms/image ; rendu processeur : ${tCPU.toFixed(1)} ms/image ; rendu GPU : ${tGPU.toFixed(2)} ms/image (lecture comprise)`);
+  say(`écarts GPU / processeur : ${diff} composantes sur ${W * H * 3} (${(100 * diff / (W * H * 3)).toFixed(3)} %), dont ${n1} d'un code ; écart max ${maxd}`);
+  window.RESULT = {diff, maxd, tGPU, tCPU, tRS};
+})().catch(e => { say('erreur : ' + e.message); window.RESULT = {err: e.message}; });
+</script></body></html>

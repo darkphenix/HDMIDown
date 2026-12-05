@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="fr"><head><meta charset="utf-8"><title>HDMIDown</title>
+<style>
+html,body{margin:0;background:#000;overflow:hidden;cursor:none}
+canvas{position:fixed;left:0;top:0;image-rendering:pixelated}
+#gl{display:none}
+</style></head><body><canvas id="c"></canvas><canvas id="gl"></canvas>
+<script src="codec.js"></script>
+<script src="gpu.js"></script>
+<script>
+// Émetteur HDMIDown : affiche un fichier sous forme d'images codées (voir codec.js).
+// Piloté par cmd.json, relu 10 fois par seconde :
+//   {"mode": "send", "file": "files/x.bin", "session": 1234,
+//    "c": 1, "b": 2, "r": 24, "nsym": 0, "m": 2, "hold": 7, "hz": 60, "lo": 0, "hi": 255,
+//    "pre": [1.445, -0.224] | null,   (précompensation du filtre de la carte)
+//    "bcb": 4, "bcr": 4, "acb": 37, "acr": 43.5,   (couleur : bits et amplitudes Cb/Cr, optionnel)
+//    "ly": 23, "lcb": 16, "lcr": 16, "shift": true, (mode paire, voir codec.js)
+//    "gpu": true, "smart": false,     (mode paire : rendu WebGL2, arrondi intelligent)
+//    (une image toutes les hold/hz secondes)
+//    "need": [[a, b], …] | null,     (paquets à renvoyer ; null = tout, en boucle)
+//    "phase": 0,                      (chaque changement : cadence décalée d'une demi-période)
+//    "then": [[a, b], …] | null}      (premier passage : paquets déjà manqués, envoyés dès la fin de la file)
+//   {"mode": "idle"}                  (écran noir)
+// Le récepteur (Mac) met à jour « need » par le canal texte de CPC.
+// En mode paire, le GPU dessine l'image (gpu.js) et les travailleurs ne font que
+// Reed-Solomon ; sans WebGL2, retour automatique au dessin par les travailleurs.
+const cv = document.getElementById('c'), ctx = cv.getContext('2d', {alpha: false});
+const gcv = document.getElementById('gl');
+let W = screen.width * devicePixelRatio | 0, H = screen.height * devicePixelRatio | 0;
+function size() {
+  W = Math.round(window.innerWidth * devicePixelRatio); H = Math.round(window.innerHeight * devicePixelRatio);
+  for (const c of [cv, gcv]) {
+    c.width = W; c.height = H;
+    c.style.width = window.innerWidth + 'px'; c.style.height = window.innerHeight + 'px';
+  }
+}
+size();
+
+let st = null;          // état de l'envoi en cours
+let lastCmd = '';
+let vs = 0, shown = 0, t0 = performance.now(), encMs = 0, encN = 0, drawMs = 0;
+let gpuR = null, gpuKey = '', gpuErr = '';
+
+// Travailleurs : codent (et, sans GPU, dessinent) les bandes en parallèle.
+const NW = Math.min(6, Math.max(2, (navigator.hardwareConcurrency || 4) - 1));
+const workers = Array.from({length: NW}, () => new Worker('worker.js'));
+let jobSeq = 0;
+const pending = new Map();   // job → {frame, left}
+workers.forEach(w => w.onmessage = (e) => {
+  const {job, stripes} = e.data, j = pending.get(job);
+  if (!j) return;
+  pending.delete(job);
+  const fr = j.frame;
+  if (fr.gen !== (st && st.gen)) return;          // envoi remplacé entre-temps
+  if (st.gpu) for (const s of stripes) fr.buf.set(s.b, s.p * gpuR.stride);
+  else for (const s of stripes) fr.px.set(s.px, s.p * st.g.r * st.g.c * st.g.W);
+  if (--fr.left === 0) { encMs += performance.now() - fr.t; encN++; st.ready.push(fr); st.inflight--; produce(); }
+});
+
+function show(gpu) { gcv.style.display = gpu ? 'block' : 'none'; cv.style.display = gpu ? 'none' : 'block'; }
+function black() { show(false); ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H); }
+
+// Moteur GPU pour cette géométrie (réutilisé tant que rien ne change), ou null.
+function gpuFor(g, cmd) {
+  if (!g.pair || cmd.gpu === false || !window.HDMGPU) return null;
+  const opt = {lo: cmd.lo ?? 0, hi: cmd.hi ?? 255, acb: cmd.acb || 0, acr: cmd.acr || 0, pre: cmd.pre || null,
+               shift: cmd.shift !== false, smart: !!cmd.smart, smartw: cmd.smartw || 1};
+  const key = JSON.stringify([g, opt]);
+  if (key === gpuKey && gpuR) return gpuR;
+  try { gpuR = HDMGPU.renderer(gcv, g, opt); gpuKey = key; gpuErr = ''; return gpuR; }
+  catch (e) { gpuErr = String(e.message || e); console.error('GPU :', e); gpuR = null; gpuKey = ''; return null; }
+}
+
+async function setup(cmd) {
+  st = null; black();
+  if (cmd.mode !== 'send') return;
+  const g = HDM.geometry({W, H, c: cmd.c, b: cmd.b, r: cmd.r, nsym: cmd.nsym, m: cmd.m || 0, bcb: cmd.bcb || 0, bcr: cmd.bcr || 0,
+                          ly: cmd.ly || 0, lcb: cmd.lcb || 0, lcr: cmd.lcr || 0});
+  const gpu = !!gpuFor(g, cmd);
+  const buf = new Uint8Array(await (await fetch(cmd.file, {cache: 'no-store'})).arrayBuffer());
+  const hash = [...new Uint8Array(await crypto.subtle.digest('SHA-256', buf))].map(x => x.toString(16).padStart(2, '0')).join('');
+  const total = Math.ceil(buf.length / g.pcap);
+  const meta = new TextEncoder().encode(JSON.stringify({
+    name: cmd.file.split('/').pop(), size: buf.length, sha256: hash, total, pcap: g.pcap, W, H}));
+  st = {cmd, g, buf, total, meta, gpu, gen: Math.random(), queue: null, qi: 0, ready: [], inflight: 0, free: [],
+        period: Math.max(1, cmd.hold | 0) * 1000 / (cmd.hz || 60), nextAt: 0,
+        late: 0, maxLate: 0, starved: 0, shifts: 0, wasStarved: false,   // diagnostic (titre de la fenêtre)
+        then: cmd.then || null};
+  if (gpu) { gpuR.black(); show(true); }
+  setNeed(cmd.need);
+  produce();
+}
+
+function expand(ranges) { const q = []; for (const [a, b] of ranges) for (let i = a; i <= b; i++) q.push(i); return q; }
+function setNeed(need) {
+  const q = need ? expand(need) : expand([[0, st.total]]);
+  st.queue = q.length ? q : [0];
+  st.qi = 0;
+}
+// Paquet suivant ; au bout de la file du premier passage, on enchaîne sur les paquets que
+// le récepteur a déjà signalés manquants (« then ») plutôt que de tout reprendre au début.
+function nextIndex() {
+  if (st.qi >= st.queue.length && st.then && st.then.length) { st.queue = expand(st.then); st.qi = 0; st.then = null; }
+  return st.queue[st.qi++ % st.queue.length];
+}
+
+// Prépare des images d'avance (2 au plus, prêtes ou en cours).
+function produce() {
+  while (st && st.ready.length + st.inflight < 2) {
+    const {g, buf, meta, cmd} = st;
+    let fr;
+    if (st.gpu) fr = {buf: st.free.pop() || new Uint8Array(g.P * gpuR.stride), left: NW, gen: st.gen, t: performance.now()};
+    else {
+      const img = st.free.pop() || ctx.createImageData(W, H);
+      fr = {img, px: new Uint32Array(img.data.buffer), left: NW, gen: st.gen, t: performance.now()};
+    }
+    const jobs = Array.from({length: NW}, () => []);
+    for (let p = 0; p < g.P; p++) {
+      const i = nextIndex();
+      const payload = i === 0 ? meta : buf.slice((i - 1) * g.pcap, Math.min(i * g.pcap, buf.length));
+      jobs[p % NW].push({p, type: i === 0 ? 1 : 0, index: i, payload});
+    }
+    st.inflight++;
+    jobs.forEach((stripes, k) => {
+      const job = ++jobSeq;
+      pending.set(job, {frame: fr});
+      workers[k].postMessage({job, g, lo: cmd.lo ?? 0, hi: cmd.hi ?? 255, pre: cmd.pre || null,
+        ac: [cmd.acb || 0, cmd.acr || 0], shift: cmd.shift !== false, smart: !!cmd.smart, smartw: cmd.smartw || 1, session: cmd.session,
+        bytesOnly: st.gpu, stripes});
+    });
+  }
+}
+
+function tick(now) {
+  vs++;
+  if (st && st.nextAt && now >= st.nextAt - 3 && !st.ready.length && !st.wasStarved) { st.starved++; st.wasStarved = true; }
+  if (st && st.ready.length && now >= st.nextAt - 3) {
+    const lt = st.nextAt ? now - st.nextAt : 0;
+    if (lt > 10) st.late++;
+    st.maxLate = Math.max(st.maxLate, lt); st.wasStarved = false;
+    const fr = st.ready.shift();
+    const t = performance.now();
+    if (st.gpu) { gpuR.draw(fr.buf); st.free.push(fr.buf); }
+    else { ctx.putImageData(fr.img, 0, 0); st.free.push(fr.img); }
+    drawMs += performance.now() - t;
+    st.nextAt = (now - st.nextAt > st.period) ? now + st.period : st.nextAt + st.period;
+    shown++;
+    produce();
+  }
+  if (now - t0 > 2000) {
+    if (st) document.title = `HDMIDown ${(vs * 1000 / (now - t0)).toFixed(1)} Hz, ${(shown * 1000 / (now - t0)).toFixed(1)} i/s, ` +
+      `codage ${(encMs / Math.max(1, encN)).toFixed(0)} ms (${NW} trav.), affichage ${(drawMs / Math.max(1, shown)).toFixed(1)} ms, ` +
+      (st.gpu ? 'GPU' + (st.cmd.smart ? ' arrondi+' + (st.cmd.smartw || 1) : '') : 'CPU' + (gpuErr ? ' (GPU : ' + gpuErr + ')' : '')) +
+      ` · envoi : ${st.late} en retard (max ${st.maxLate.toFixed(0)} ms), ${st.starved} sans image prête, ${st.shifts} décalages`;
+    vs = 0; shown = 0; encMs = 0; encN = 0; drawMs = 0; t0 = now;
+  }
+  requestAnimationFrame(tick);
+}
+
+async function poll() {
+  try {
+    const text = await (await fetch('cmd.json', {cache: 'no-store'})).text();
+    if (text !== lastCmd) {
+      const cmd = JSON.parse(text), prev = lastCmd ? JSON.parse(lastCmd) : {};
+      lastCmd = text;
+      const same = st && ['mode', 'file', 'session', 'c', 'b', 'r', 'nsym', 'm', 'lo', 'hi', 'pre', 'bcb', 'bcr', 'acb', 'acr', 'ly', 'lcb', 'lcr',
+                          'shift', 'gpu', 'smart', 'smartw']
+        .every(k => JSON.stringify(prev[k]) === JSON.stringify(cmd[k]));
+      if (same) {
+        // « need » inchangé : on garde sa place dans la file (sinon on repartirait du début).
+        if (JSON.stringify(prev.need) !== JSON.stringify(cmd.need)) setNeed(cmd.need);
+        if (JSON.stringify(prev.then) !== JSON.stringify(cmd.then)) st.then = cmd.then || null;
+        st.period = Math.max(1, cmd.hold | 0) * 1000 / (cmd.hz || 60);
+        // Décalage de phase demandé par le récepteur (images vues en double) : une demi-période.
+        if ((cmd.phase || 0) !== (prev.phase || 0)) { st.nextAt += st.period / 2; st.shifts++; }
+      }
+      else await setup(cmd);
+    }
+  } catch (e) { console.error(e); }
+  setTimeout(poll, 100);
+}
+window.addEventListener('resize', () => { size(); lastCmd = ''; gpuKey = ''; });
+// Écran toujours allumé tant que la page est ouverte (sinon Windows l'éteint au bout
+// de quelques minutes sans clavier ni souris, et la sortie HDMI se coupe).
+const wake = () => navigator.wakeLock && navigator.wakeLock.request('screen').catch(() => {});
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') wake(); });
+wake();
+black(); poll(); requestAnimationFrame(tick);
+</script></body></html>

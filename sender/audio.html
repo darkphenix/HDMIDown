@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="fr"><head><meta charset="utf-8"><title>HDMIDown audio</title>
+<style>html,body{margin:0;background:#000;color:#888;font:20px sans-serif}</style></head><body><div id="s">…</div><script>
+// Test du canal audio HDMI : joue en boucle 1 s (48 000 trames stéréo) d'échantillons
+// 16 bits pseudo-aléatoires (voir tools/audio.py, même générateur) sur la sortie audio
+// dont le nom contient ?sink=… (par défaut « UGREEN »), sans toucher à la sortie par défaut.
+// Edge : --autoplay-policy=no-user-gesture-required --use-fake-ui-for-media-stream
+const q = new URLSearchParams(location.search), want = (q.get('sink') || 'UGREEN').toLowerCase();
+const amp = Number(q.get('amp') || 1);
+const say = (t) => { document.getElementById('s').textContent = t; document.title = 'HDMIDown audio : ' + t; };
+async function main() {
+  // Les identifiants des sorties ne sont visibles qu'après une autorisation micro (accordée d'office ici).
+  try { (await navigator.mediaDevices.getUserMedia({audio: true})).getTracks().forEach(t => t.stop()); } catch (e) {}
+  const outs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'audiooutput');
+  const dev = outs.find(d => d.label.toLowerCase().includes(want));
+  if (!dev) { say('sortie introuvable : ' + outs.map(d => d.label).join(' / ')); return; }
+  const ac = new AudioContext({sampleRate: 48000});
+  await ac.setSinkId(dev.deviceId);
+  const N = 48000, buf = ac.createBuffer(2, N, 48000);
+  let x = 12345;
+  const L = buf.getChannelData(0), R = buf.getChannelData(1);
+  for (let i = 0; i < N; i++) for (const ch of [L, R]) {
+    x = (Math.imul(x, 1103515245) + 12345) & 0x7FFFFFFF;
+    const s = ((x >>> 15) & 0xFFFF) - 32768;   // -32768 … 32767
+    ch[i] = s / 32768 * amp;
+  }
+  const src = ac.createBufferSource(); src.buffer = buf; src.loop = true; src.connect(ac.destination); src.start();
+  if (navigator.wakeLock) navigator.wakeLock.request('screen').catch(() => {});
+  say(`lecture sur « ${dev.label} » (${ac.sampleRate} Hz, latence ${(ac.baseLatency * 1000).toFixed(0)} ms, état ${ac.state})`);
+}
+main().catch(e => say('erreur : ' + e));
+</script></body></html>
