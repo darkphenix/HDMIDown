@@ -1,18 +1,19 @@
 # HDMIDown — copier un fichier par un câble HDMI
 
-**22,5 Mo/s d'un PC Windows vers un Mac, sans réseau ni clé USB.** Le PC affiche le
-fichier sous forme d'images ; une carte de capture HDMI → USB les filme ; le Mac les
-relit, corrige les erreurs et vérifie le fichier à l'octet près (SHA-256).
+**22,5 Mo/s d'un PC Windows vers un Mac, sans réseau ni clé USB.** Le PC A transforme
+le fichier en images et les affiche sur sa sortie HDMI ; une carte de capture les fait
+passer au PC B (un Mac), qui relit ces images et reconstitue le fichier à l'octet près.
 
 [![Aperçu de la vidéo de démonstration](demo/apercu.jpg)](demo/hdmidown-insta.mp4)
 
 ▶ [Vidéo de démonstration](demo/hdmidown-insta.mp4) (22 s, format vertical) : un vrai
 transfert de 210 Mo en 9,3 s.
 
-*In English: HDMIDown moves a file from a Windows PC to a Mac through an HDMI cable
-and a cheap USB 2.0 capture card, at 22.5 MB/s. The PC renders the file as coloured
-frames (WebGL2), the Mac captures them uncompressed, demodulates them (Rust),
-corrects errors with Reed-Solomon and checks the SHA-256. Docs are in French.*
+*In English: HDMIDown moves a file from a Windows PC (PC A) to a Mac (PC B) through an
+HDMI cable and a cheap USB 2.0 capture card, at 22.5 MB/s. PC A renders the file as
+coloured frames (WebGL2) on its HDMI output, PC B captures them uncompressed,
+demodulates them (Rust), corrects errors with Reed-Solomon and checks the SHA-256.
+Docs are in French.*
 
 > Projet expérimental, mis au point sur un seul montage (un portable Windows, une carte
 > UGREEN 25854, un Mac). Les réglages (niveaux, filtre de la carte, phase…) ont été
@@ -20,10 +21,10 @@ corrects errors with Reed-Solomon and checks the SHA-256. Docs are in French.*
 
 ## Sommaire
 
-- [Comment ça marche](#comment-ça-marche)
+- [Le principe](#le-principe)
+- [Utilisation, pas à pas](#utilisation-pas-à-pas)
 - [Résultats](#résultats)
-- [Matériel et installation](#matériel-et-installation)
-- [Utilisation](#utilisation)
+- [Comment ça marche, en détail](#comment-ça-marche-en-détail)
 - [Ce qui limite le débit](#ce-qui-limite-le-débit)
 - [Ce que la carte fait à l'image (mesures)](#ce-que-la-carte-fait-à-limage-mesures)
 - [Format des images](#format-des-images)
@@ -32,36 +33,154 @@ corrects errors with Reed-Solomon and checks the SHA-256. Docs are in French.*
 - [Pistes essayées sans gain](#pistes-essayées-sans-gain)
 - [Fichiers](#fichiers)
 
-## Comment ça marche
+## Le principe
+
+Deux ordinateurs, et **aucun réseau** entre eux :
+
+| | Rôle | Ce qu'il fait |
+|---|---|---|
+| **PC A** (Windows) | l'**émetteur** : il a le fichier | il transforme le fichier en images et les affiche en plein écran sur sa sortie HDMI, comme sur un second écran |
+| **PC B** (Mac) | le **récepteur** : il veut le fichier | une carte de capture HDMI → USB lui fait voir cet « écran » comme une webcam ; il relit chaque image et reconstitue le fichier |
+
+Il n'y a **pas de fichier vidéo** : rien n'est enregistré ni compressé. Le PC A
+affiche une suite d'images, 10 par seconde, et la carte de capture les transmet au
+PC B au fur et à mesure, pixel pour pixel. À l'œil, l'écran HDMI montre une neige
+colorée : ce sont les octets du fichier.
+
+```mermaid
+flowchart LR
+  subgraph A["PC A · Windows · émetteur"]
+    direction TB
+    a1["fichier<br>(ex. 210 Mo)"] --> a2["découpé en paquets de 50 Ko<br>+ code correcteur d'erreurs"]
+    a2 --> a3["45 paquets par image<br>1920×1080 = 2,25 Mo"]
+    a3 --> a4["images affichées en plein écran<br>sur la sortie HDMI, 10 par seconde"]
+  end
+  subgraph B["PC B · Mac · récepteur"]
+    direction TB
+    b1["chaque image capturée<br>est relue pixel par pixel"] --> b2["paquets corrigés<br>et vérifiés"]
+    b2 --> b3["fichier reconstitué,<br>identique (SHA-256)"]
+  end
+  a4 -->|"câble HDMI → carte de capture → USB"| b1
+  b2 -.->|"paquets manquants<br>(canal retour)"| a4
+```
+
+**Exemple avec un fichier de 210 Mo :**
+
+1. **Découpage** (PC A) : le fichier est coupé en ~4 200 paquets de 50 Ko. Chaque
+   paquet reçoit un en-tête (son numéro), une somme de contrôle et 3 % de code
+   correcteur d'erreurs (Reed-Solomon), qui permet de réparer les petites erreurs de
+   lecture sans rien renvoyer.
+2. **Des paquets aux pixels** (PC A) : chaque image de 1920×1080 est coupée en 45
+   bandes horizontales de 24 lignes, et chaque bande porte un paquet. Dans une bande,
+   chaque paire de pixels voisins porte 18 bits : la luminosité de chacun des deux
+   pixels (32 niveaux, soit 5 bits chacun) et une couleur commune (16 × 16 nuances,
+   8 bits). Le début de chaque bande est un motif connu, qui sert au PC B à se caler.
+3. **Affichage** (PC A) : une page web en plein écran sur l'écran HDMI (Edge) dessine
+   une nouvelle image toutes les 100 ms avec la carte graphique. 210 Mo, c'est ~93
+   images, soit ~9,3 s.
+4. **Capture** (carte) : la carte reçoit l'image HDMI et la passe au PC B par USB,
+   non compressée, 10 images par seconde.
+5. **Lecture** (PC B) : pour chaque bande, le récepteur se cale sur le motif connu,
+   mesure le niveau de chaque pixel, en déduit les bits, corrige les erreurs, vérifie
+   la somme de contrôle et range le paquet à sa place dans le fichier.
+6. **Renvois** (PC B → PC A) : les paquets manqués ou illisibles sont redemandés au
+   PC A, qui les réaffiche.
+7. **Vérification** (PC B) : l'empreinte SHA-256 du fichier reçu est comparée à celle
+   du fichier d'origine.
+
+![Une image envoyée par le PC A, telle que le PC B la reçoit, avec un zoom](demo/image-envoyee.jpg)
+
+## Utilisation, pas à pas
+
+### Ce qu'il faut
+
+| | Ici | À installer |
+|---|---|---|
+| **PC A** (émetteur) | portable Windows (i7-6700HQ, GTX 1070) | Edge et Python 3 (petit serveur web local) ; le reste, `hdmidown` le copie tout seul |
+| **Carte de capture** | UGREEN 25854, HDMI → USB 2.0 | — |
+| **PC B** (récepteur) | Mac (macOS) | Python 3 + numpy, Rust (cargo), outils Xcode (Swift) |
+| **Pilotage du PC A** | CPC, un autre projet ([voir plus bas](#le-pilotage-du-pc-a)) | — |
+| Pour la vidéo seulement | | Node.js ≥ 22, Google Chrome, ffmpeg |
+
+### 1. Brancher
 
 ```
-PC A (Windows)                                         Mac
-fichier ─▶ Edge plein écran ──HDMI──▶ carte de capture ──USB 2──▶ HDMI Capture.app ─▶ keeper ─▶ hdmirecv ─▶ fichier
-             ▲  (send.html, WebGL2)        (UGREEN 25854)            (images brutes)              (Rust)        │
-             └───────────── cmd.json : paquets manquants, phase ◀── canal texte (CPC, USB) ◀─────────────────┘
+PC A (sortie HDMI) ──câble HDMI──▶ carte de capture ──USB──▶ PC B
 ```
 
-1. **Émetteur** (PC A, `sender/`) : une page web en plein écran sur l'écran HDMI
-   (Edge en kiosque, servie en local). Le fichier est découpé en paquets protégés
-   par Reed-Solomon (6 Web Workers) ; le GPU (WebGL2) dessine chaque image : 45
-   paquets, soit 2,25 Mo de données. Chaque paire de pixels porte 18 bits : la
-   luminance de chaque pixel sur 32 niveaux, plus la couleur (Cb, Cr) sur 16 niveaux.
-   Une nouvelle image toutes les 100 ms.
-2. **Capture** (Mac, `capture/`, `tools/keeper.py`) : la carte livre du 1080p **non
-   compressé** à 10 images/s (`yuvs`, 4:2:2) ; une petite appli Swift (AVFoundation)
-   envoie les images brutes au « keeper », qui garde la carte ouverte et les diffuse
-   en TCP.
-3. **Récepteur** (Mac, `recv/`, Rust) : pour chaque bande de l'image (un paquet), il
-   recale gain et décalage sur un préambule connu, défait le filtre de netteté de la
-   carte, décide les symboles, corrige avec Reed-Solomon, vérifie le CRC, écrit le
-   paquet à sa place dans le fichier. À la fin : SHA-256 comparé à celui du PC A.
-4. **Canal retour** : le récepteur écrit dans `cmd.json`, sur le PC A, les paquets
-   à renvoyer (et d'autres consignes, voir plus bas) ; l'émetteur relit ce fichier
-   toutes les 100 ms. Ici ce canal passe par **CPC**, un autre projet (non inclus) :
-   un ESP32-S3 branché en USB sur le PC A qui fournit un canal texte vers un petit
-   agent PowerShell. `hdmidown` ne s'en sert que par deux opérations, « exécuter une
-   commande PowerShell » et « écrire un fichier » (fonction `agent()`) : n'importe
-   quel autre moyen de les faire (SSH, partage…) conviendrait.
+Sur le PC A, régler l'affichage sur **Étendre ces écrans** (Paramètres → Système →
+Écran) : l'écran HDMI devient un second écran en 1080p60. Ni « Dupliquer » ni
+« Afficher uniquement sur 2 » ne marchent avec cette carte (voir les
+[mesures](#ce-que-la-carte-fait-à-limage-mesures)).
+
+### 2. Préparer le PC B (une fois)
+
+```bash
+capture/build.sh                     # construit « HDMI Capture.app » (dans build/)
+(cd recv && cargo build --release)   # construit le récepteur
+```
+
+Au premier lancement, macOS demande l'accès Caméra pour **HDMI Capture.app** : il ne
+l'accorde qu'à une appli qui déclare cet usage, d'où ce petit paquet. Le reconstruire
+redemande l'autorisation.
+
+Le PC A n'a rien à préparer : `hdmidown` y copie l'émetteur
+(`%USERPROFILE%\hdmidown`) quand il le faut.
+
+### 3. Lancer un transfert, depuis le PC B
+
+Tout se commande depuis le PC B. Le chemin donné est celui du fichier **sur le PC A** :
+
+```bash
+./hdmidown get 'C:\Users\moi\Documents\fichier.zip'
+```
+
+Le fichier arrive sur le PC B dans `~/Downloads/hdmidown/`. Ce que fait la commande,
+machine par machine :
+
+| | Où | Ce qui se passe |
+|---|---|---|
+| 1 | PC B | la capture démarre (HDMI Capture.app et `tools/keeper.py`) |
+| 2 | PC A | l'émetteur est copié dans `%USERPROFILE%\hdmidown` ; un serveur web local et Edge en plein écran démarrent sur l'écran HDMI |
+| 3 | PC A | le fichier est rendu visible pour l'émetteur (un lien, sans copie) ; `cmd.json` lui dit « envoie ce fichier » |
+| 4 | PC A | l'écran HDMI affiche les images, 10 par seconde |
+| 5 | PC B | le récepteur lit les images, redemande les paquets manquants, vérifie le SHA-256 et écrit le fichier |
+| 6 | PC A | l'écran HDMI repasse au noir ; le lien est supprimé (jamais l'original) |
+
+Pendant le transfert, sur le PC B : **tableau de bord** sur <http://127.0.0.1:8790/>
+(image capturée, état de chaque bande, progression, débit, bruit, carte des paquets)
+et **démonstrateur** vertical 9:16 sur <http://127.0.0.1:8790/insta>.
+
+Autres commandes :
+
+```bash
+./hdmidown get 'C:\…\fichier' --out ./recus --profil couleur   # autre dossier, autre profil (paire17, brut, mjpeg)
+./hdmidown get 'C:\…\fichier' --set lo=38 --set hi=217         # réglage d'essai d'un profil (JSON)
+./hdmidown get 'C:\…\fichier' --film demo/film.mp4             # filme le démonstrateur (voir plus bas)
+./hdmidown etat                                                # état du PC A et de la capture
+./hdmidown stop                                                # émetteur au noir, capture arrêtée
+```
+
+| Variable d'environnement | Rôle | Par défaut |
+|---|---|---|
+| `HDMIDOWN_TARGET` | nom du PC A dans le hub CPC | la première cible du hub |
+| `HDMIDOWN_REMOTE` | dossier de l'émetteur sur le PC A | `%USERPROFILE%\hdmidown` |
+| `HDMIDOWN_RECV` | options d'essai du récepteur, ex. `--test-perte 500` (perd un paquet sur 500 au 1er passage) | — |
+
+Hors matériel, `tools/sim.js` simule toute la chaîne (carte comprise : filtre, bruit,
+sous-échantillonnage de la couleur) pour essayer un réglage.
+
+### Le pilotage du PC A
+
+Le câble HDMI ne va que dans un sens, du PC A vers le PC B. Pour dire au PC A quoi
+envoyer, puis quels paquets renvoyer, il faut un second lien, même très lent
+(quelques Ko). Ici, c'est **CPC**, un autre projet, **non inclus** : un ESP32-S3
+branché en USB sur le PC A, qui donne au PC B un canal texte vers un petit agent
+PowerShell, par un hub local (port 8777).
+
+Seules deux opérations servent : « exécuter une commande PowerShell » et « écrire un
+fichier ». Pour passer par autre chose (SSH, dossier partagé…), il faut remplacer
+`agent()` dans `hdmidown` et `hub_post()` dans `recv/src/main.rs`.
 
 ## Résultats
 
@@ -96,55 +215,33 @@ rapportés à la demi-distance entre niveaux, chroma pondérée par `smartw`). S
 | **intelligent, smartw = 3** | 58 ppm | **156 ppm** (−8 % au total) |
 | intelligent, smartw = 6 | 80 ppm | 164 ppm |
 
-## Matériel et installation
+## Comment ça marche, en détail
 
-| Élément | Ici |
-|---|---|
-| PC A (émetteur) | portable Windows (i7-6700HQ, GTX 1070), Edge, Python 3 (serveur web local) |
-| Carte de capture | UGREEN 25854, HDMI → USB 2.0 (1080p non compressé à 10 i/s, ou MJPEG) |
-| Mac (récepteur) | macOS ; Python 3 + numpy, Rust (cargo), Swift (outils Xcode) |
-| Canal retour | CPC (ESP32-S3 en USB + hub local sur le Mac, port 8777), voir plus haut |
-| Pour la vidéo | Node.js ≥ 22, Google Chrome, ffmpeg (`--film` seulement) |
-
-Sur le PC A, l'écran HDMI doit être en mode **Étendre** (pas Dupliquer : voir les
-mesures). Rien d'autre à installer : `hdmidown` copie l'émetteur dans
-`%USERPROFILE%\hdmidown` et lance Edge sur l'écran HDMI.
-
-```bash
-capture/build.sh                     # construit « HDMI Capture.app » (dans build/)
-(cd recv && cargo build --release)   # construit le récepteur
+```
+PC A (Windows)                                         PC B (Mac)
+fichier ─▶ Edge plein écran ──HDMI──▶ carte de capture ──USB 2──▶ HDMI Capture.app ─▶ keeper ─▶ hdmirecv ─▶ fichier
+             ▲  (send.html, WebGL2)        (UGREEN 25854)            (images brutes)              (Rust)        │
+             └───────────── cmd.json : paquets manquants, phase ◀── canal texte (CPC, USB) ◀─────────────────┘
 ```
 
-Au premier lancement, macOS demande l'accès Caméra pour **HDMI Capture.app** : il ne
-l'accorde qu'à une appli qui déclare cet usage, d'où ce petit paquet. Le reconstruire
-redemande l'autorisation.
-
-## Utilisation
-
-```bash
-./hdmidown get 'C:\chemin\vers\fichier.zip'                    # → ~/Downloads/hdmidown/ (profil paire)
-./hdmidown get 'C:\…\fichier' --out ./recus --profil couleur   # ou paire17, brut, mjpeg
-./hdmidown get 'C:\…\fichier' --set lo=38 --set hi=217         # réglage d'essai d'un profil (JSON)
-./hdmidown get 'C:\…\fichier' --film demo/film.mp4             # filme le démonstrateur (voir plus bas)
-./hdmidown etat
-./hdmidown stop                                                # émetteur au noir, capture arrêtée
-```
-
-`get` vérifie le hub, lance la capture si besoin, met l'émetteur à jour sur le PC A,
-puis lance le récepteur. Variables d'environnement :
-
-| Variable | Rôle | Par défaut |
-|---|---|---|
-| `HDMIDOWN_TARGET` | nom du PC A dans le hub CPC | la première cible du hub |
-| `HDMIDOWN_REMOTE` | dossier de l'émetteur sur le PC A | `%USERPROFILE%\hdmidown` |
-| `HDMIDOWN_RECV` | options d'essai du récepteur, ex. `--test-perte 500` (perd un paquet sur 500 au 1er passage) | — |
-
-Pendant un transfert : **tableau de bord** sur <http://127.0.0.1:8790/> (image
-capturée, état de chaque bande, progression, débit, bruit, carte des paquets) et
-**démonstrateur** vertical 9:16 sur <http://127.0.0.1:8790/insta>.
-
-Hors matériel, `tools/sim.js` simule toute la chaîne (carte comprise : filtre, bruit,
-sous-échantillonnage de la couleur) pour essayer un réglage.
+1. **Émetteur** (PC A, `sender/`) : une page web en plein écran sur l'écran HDMI
+   (Edge en kiosque, servie en local). Le fichier est découpé en paquets protégés
+   par Reed-Solomon (6 Web Workers) ; le GPU (WebGL2) dessine chaque image : 45
+   paquets, soit 2,25 Mo de données. Chaque paire de pixels porte 18 bits : la
+   luminance de chaque pixel sur 32 niveaux, plus la couleur (Cb, Cr) sur 16 niveaux.
+   Une nouvelle image toutes les 100 ms.
+2. **Capture** (PC B, `capture/`, `tools/keeper.py`) : la carte livre du 1080p **non
+   compressé** à 10 images/s (`yuvs`, 4:2:2) ; une petite appli Swift (AVFoundation)
+   envoie les images brutes au « keeper », qui garde la carte ouverte et les diffuse
+   en TCP.
+3. **Récepteur** (PC B, `recv/`, Rust) : pour chaque bande de l'image (un paquet), il
+   recale gain et décalage sur un préambule connu, défait le filtre de netteté de la
+   carte, décide les symboles, corrige avec Reed-Solomon, vérifie le CRC, écrit le
+   paquet à sa place dans le fichier. À la fin : SHA-256 comparé à celui du PC A.
+4. **Canal retour** : le récepteur écrit dans `cmd.json`, sur le PC A, les paquets
+   à renvoyer (et d'autres consignes, voir plus bas) ; l'émetteur relit ce fichier
+   toutes les 100 ms. Ce canal passe par CPC (voir
+   [Le pilotage du PC A](#le-pilotage-du-pc-a)).
 
 ## Ce qui limite le débit
 
@@ -293,7 +390,7 @@ une mesure, impact et passage en do majeur à la fin. Mixée à −14 LUFS, crê
   15–18 Mo/s. Les autres modes non compressés (1360×768 à 20, 1280×960 à 15…) ont
   au mieux le même débit de pixels que 1080p10.
 - **Audio HDMI** (`sender/audio.html` + `tools/audio.py`) : la carte a une entrée audio
-  stéréo 48 kHz 16 bits, et la capturer ne ralentit pas la vidéo. Mais le Mac en reçoit
+  stéréo 48 kHz 16 bits, et la capturer ne ralentit pas la vidéo. Mais le PC B en reçoit
   des blocs de 512 trames manquants (~2 %), et Windows ne restitue pas les échantillons
   au bit près (gain 0,988 en mode partagé). Gain possible : 0,19 Mo/s (+1 %) au mieux,
   moins après correction des pertes : pas retenu.
@@ -321,3 +418,4 @@ une mesure, impact et passage en do majeur à la fin. Mixée à −14 LUFS, crê
 | `sender/audio.html`, `tools/audio.py` | essai du canal audio HDMI |
 | `tools/film.js`, `tools/musique.py` | vidéo verticale du démonstrateur, musique originale |
 | `demo/hdmidown-insta.mp4`, `apercu.jpg` | la vidéo (210 Mo en 9,3 s, 22,6 Mo/s) et son aperçu |
+| `demo/image-envoyee.jpg` | une vraie image reçue, avec un zoom (illustration du principe) |
