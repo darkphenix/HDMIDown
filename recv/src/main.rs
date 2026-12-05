@@ -400,6 +400,9 @@ struct Packet {
     payload: Vec<u8>,
     corrected: usize,
     noise: Noise,
+    /// Détail de la bande (mesures, décisions, erreurs), seulement quand le démonstrateur
+    /// fige une image (/zoom/arm) : voir stripe_pairs.
+    zoom: Option<Value>,
 }
 
 /// Écart entre la valeur mesurée d'une case et le niveau émis (connu une fois
@@ -495,9 +498,9 @@ impl Dec {
         Ok((data, fixed, corrected, index, len))
     }
 
-    fn stripe(&self, f: &Frame, p: usize, have: &Mutex<HashSet<u32>>) -> Out {
+    fn stripe(&self, f: &Frame, p: usize, have: &Mutex<HashSet<u32>>, detail: bool) -> Out {
         if self.g.pair {
-            return self.stripe_pairs(f, p, have);
+            return self.stripe_pairs(f, p, have, detail);
         }
         let g = &self.g;
         let c = g.c;
@@ -653,11 +656,11 @@ impl Dec {
                 }
             }
         }
-        Out::Ok(Packet { typ: data[3], index, payload: data[HDR..HDR + len].to_vec(), corrected, noise })
+        Out::Ok(Packet { typ: data[3], index, payload: data[HDR..HDR + len].to_vec(), corrected, noise, zoom: None })
     }
     /// Mode paire : Y décidés, luminance affichée recalculée (T⁻¹), centres de chroma,
     /// chroma décidée avec retour (DFE), index mixte de K bits par paire.
-    fn stripe_pairs(&self, f: &Frame, p: usize, have: &Mutex<HashSet<u32>>) -> Out {
+    fn stripe_pairs(&self, f: &Frame, p: usize, have: &Mutex<HashSet<u32>>, detail: bool) -> Out {
         let g = &self.g;
         let po = self.po.as_ref().unwrap();
         let (w, gw, pw, ly) = (g.w, g.gw, g.pw, g.ly);
@@ -787,6 +790,7 @@ impl Dec {
         whiten(&mut fixed);
         let mut rdr = BitRd { d: &fixed, pos: 0, acc: 0, nb: 0 };
         let (mut tb, mut tr, mut known) = (vec![0u8; np], vec![0u8; np], vec![false; np]);
+        let mut ty = if detail { vec![255u8; g.r * gw] } else { vec![] };   // niveaux émis (détail)
         for q in 0..np {
             let (cy, kk) = (q / pw, q % pw);
             let (y0, y1) = if q < p0 {
@@ -807,6 +811,9 @@ impl Dec {
             };
             for (j, t) in [y0, y1].into_iter().enumerate() {
                 let ci = cy * gw + 2 * kk + j;
+                if detail {
+                    ty[ci] = t as u8;
+                }
                 let r = (cells[ci] - b0) * ia - t as f32;
                 noise.ss += (r * r) as f64;
                 noise.n += 1;
@@ -834,7 +841,43 @@ impl Dec {
                 noise.cerr += (sr[q] != tr[q]) as u64;
             }
         }
-        Out::Ok(Packet { typ: data[3], index, payload: data[HDR..HDR + len].to_vec(), corrected, noise })
+        // Détail pour le démonstrateur : étalonnage (préambule mesuré, droite niveau → code),
+        // premières paires de données (mesures, décisions, symboles émis) et décisions fausses,
+        // toutes corrigées ensuite par Reed-Solomon. Coordonnées en pixels de l'image.
+        let zoom = detail.then(|| {
+            let xy = |ci: usize| (g.m + ci % gw, y0r + ci / gw);
+            let yerr: Vec<Value> = (0..g.r * gw)
+                .filter(|&ci| ty[ci] != 255 && ys[ci] != ty[ci])
+                .take(60)
+                .map(|ci| { let (x, y) = xy(ci); json!([x, y, cells[ci], ys[ci], ty[ci]]) })
+                .collect();
+            let mut cerr: Vec<Value> = vec![];
+            for q in p0..np {
+                if !known[q] || cerr.len() >= 60 {
+                    continue;
+                }
+                let (x, y) = xy((q / pw) * gw + 2 * (q % pw));
+                if sb[q] != tb[q] {
+                    cerr.push(json!([x, y, "cb", cbm[q], sb[q], tb[q]]));
+                }
+                if sr[q] != tr[q] {
+                    cerr.push(json!([x, y, "cr", crm[q], sr[q], tr[q]]));
+                }
+            }
+            let pairs: Vec<Value> = (p0..(p0 + 16).min(np))
+                .filter(|&q| known[q])
+                .map(|q| {
+                    let ci = (q / pw) * gw + 2 * (q % pw);
+                    let (x, y) = xy(ci);
+                    json!({"x": x, "y": y, "m": [cells[ci], cells[ci + 1]], "d": [ys[ci], ys[ci + 1]],
+                           "c": [cbm[q], crm[q]], "s": [sb[q], sr[q]], "t": [ty[ci], ty[ci + 1], tb[q], tr[q]]})
+                })
+                .collect();
+            json!({"band": p, "y0": y0r, "index": index, "corrected": corrected, "fit": [a, b],
+                   "pre": cells[..g.pre].to_vec(), "pairs": pairs, "yerr": yerr, "cerr": cerr,
+                   "nyerr": noise.err, "ncerr": noise.cerr, "ny": noise.n, "nc": noise.cn})
+        });
+        Out::Ok(Packet { typ: data[3], index, payload: data[HDR..HDR + len].to_vec(), corrected, noise, zoom })
     }
 }
 
@@ -1037,7 +1080,10 @@ fn main() {
             }
         };
         frames += 1;
-        let outs: Vec<Out> = (0..g.p).into_par_iter().map(|p| dec.stripe(&f, p, &have)).collect();
+        // Démonstrateur : image figée demandée (/zoom/arm) → détail de chaque bande décodée.
+        let want_zoom = view.lock().unwrap().zoom_arm;
+        let outs: Vec<Out> = (0..g.p).into_par_iter().map(|p| dec.stripe(&f, p, &have, want_zoom)).collect();
+        let mut zbands: Vec<Value> = vec![];
         let mut wrap = false;
         for (si, o) in outs.into_iter().enumerate() {
             stripes[si] = match &o {
@@ -1058,6 +1104,9 @@ fn main() {
                         continue;
                     }
                     noise.add(&pk.noise);
+                    if let Some(z) = &pk.zoom {
+                        zbands.push(z.clone());
+                    }
                     ok += 1;
                     corr += pk.corrected;
                     last_new = Instant::now();
@@ -1078,6 +1127,35 @@ fn main() {
                 Out::Dup => dup += 1,
                 Out::Fail(e) => *fails.entry(format!("{e:?}")).or_default() += 1,
             }
+        }
+        if want_zoom && zbands.len() * 2 >= g.p {
+            // Image pleine résolution en couleur (même conversion que l'image réduite).
+            let mut rgb = vec![0u8; g.w * g.h * 3];
+            let mut row = vec![0f32; g.w];
+            let (mut cb, mut cr) = (vec![0f32; g.w / 2], vec![0f32; g.w / 2]);
+            for y in 0..g.h {
+                f.y_row(y, &mut row);
+                let col = f.c_row(y, 0, &mut cb, &mut cr);
+                for x in 0..g.w {
+                    let (u, v) = if col { ((cb[x / 2] - 126.8) / 1.08, (cr[x / 2] - 126.8) / 1.08) } else { (0.0, 0.0) };
+                    let o = 3 * (y * g.w + x);
+                    rgb[o] = (row[x] + CR_R * v).clamp(0.0, 255.0) as u8;
+                    rgb[o + 1] = (row[x] - CB_G * u - CR_G * v).clamp(0.0, 255.0) as u8;
+                    rgb[o + 2] = (row[x] + CB_B * u).clamp(0.0, 255.0) as u8;
+                }
+            }
+            let po = dec.po.as_ref();
+            let mut v = view.lock().unwrap();
+            v.zoom = json!({
+                "w": g.w, "h": g.h, "r": g.r, "m": g.m, "pw": g.pw, "bands_n": g.p, "p0": g.prec, "kb": g.kb,
+                "ly": g.ly, "lcb": g.lcb, "lcr": g.lcr, "ncw": g.ncw, "n": g.n, "k": g.k, "pcap": g.pcap,
+                "lo": po.map(|o| o.lo), "hi": po.map(|o| o.hi),
+                "elapsed": t_first.map(|t| t.elapsed().as_secs_f64()), "corrected": corr, "got": have.lock().unwrap().len(),
+                "bands": zbands,
+            });
+            v.zoom_rgb = rgb;
+            v.zoom_arm = false;
+            eprintln!("démonstrateur : image figée ({} bandes détaillées)", v.zoom["bands"].as_array().map_or(0, |a| a.len()));
         }
         let total = meta.as_ref().and_then(|m| m["total"].as_u64()).map(|t| t as u32);
         if let Some(t) = total {

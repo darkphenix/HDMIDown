@@ -8,11 +8,15 @@ cues.json (écrit par tools/film.js), en secondes de vidéo :
   line2     début de la 2e ligne ; hook_end : flash de fin d'accroche
   start     premier paquet reçu (le « drop ») ; final : fichier vérifié (impact, accord majeur)
   outro     carton de fin ; outro_lines : apparition de ses lignes ; end / total : fin
+  spb       secondes par temps (sinon choisi ici) ; freeze, resume : arrêt sur image (zoom
+            expliqué) ; zoom_steps, zoom_events : ses étapes et ce qui apparaît à l'écran
 
 Structure : nappe et battement étouffé pendant l'accroche, montée jusqu'au flash ; roulement
 de caisse claire jusqu'au premier paquet ; groove électro (128 BPM environ, la mineur) pendant
 le transfert, le tempo étant choisi pour que l'instant « fichier vérifié » tombe pile sur une
-mesure ; impact et passage en do majeur à la fin ; carton de fin en demi-temps.
+mesure ; impact et passage en do majeur à la fin ; carton de fin en demi-temps. Pendant l'arrêt
+sur image, le groove s'arrête net : nappe, pulsation sourde, tic-tac discret, une note par
+étape et un petit son par élément qui apparaît, puis montée et reprise du groove.
 """
 import json
 import sys
@@ -207,11 +211,20 @@ def swell(d=0.5):
 # ---- harmonie et tempo ----------------------------------------------------------------------
 start, final = cues['start'], cues['final']
 D = final - start
-# Nombre de temps entre le premier paquet et la fin : multiple de 4 (une mesure pile), tempo 116–134.
-cands = [nb for nb in range(4, 200, 4) if 116 <= nb * 60 / D <= 134] or \
-        [nb for nb in range(2, 200, 2) if 110 <= nb * 60 / D <= 140] or [max(2, round(D * 2))]
-nb = min(cands, key=lambda b: abs(b * 60 / D - 126))
-spb = D / nb
+if cues.get('spb'):   # choisi par film.js (l'arrêt sur image dure un nombre entier de temps)
+    spb = cues['spb']
+    nb = round(D / spb)
+else:
+    # Nombre de temps entre le premier paquet et la fin : multiple de 4 (une mesure pile), tempo 116–134.
+    cands = [nb for nb in range(4, 200, 4) if 116 <= nb * 60 / D <= 134] or \
+            [nb for nb in range(2, 200, 2) if 110 <= nb * 60 / D <= 140] or [max(2, round(D * 2))]
+    nb = min(cands, key=lambda b: abs(b * 60 / D - 126))
+    spb = D / nb
+freeze, resume = cues.get('freeze'), cues.get('resume')
+
+
+def in_zoom(t):
+    return freeze is not None and freeze - 1e-6 <= t < resume - 1e-6
 bpm = 60 / spb
 beat = lambda k: start + k * spb  # noqa: E731
 
@@ -260,6 +273,18 @@ while beat(k) < groove_end:
     t = beat(k)
     half = t >= outro           # carton de fin : demi-temps
     root, ch = chord_at(t + 1e-6)
+    if in_zoom(t):
+        # Arrêt sur image : nappe et basse tenues par mesure, pulsation sourde, tic-tac.
+        if k % 4 == 0:
+            place(music, pad([n + 12 for n in ch], 4 * spb + 0.4, bright=0.55), t, 0.24, send=0.55)
+            place(music, filt(bass(root, 4 * spb * 0.95), hi=400), t, 0.16)
+        if k % 2 == 0 and t < resume - 4 * spb:
+            place(drums, kick(muffled=True), t, 0.42)
+        place(drums, hat(), t + spb / 2, 0.07, pan=0.35)
+        for s_ in (0.25, 0.75):
+            place(drums, shaker(), t + s_ * spb, 0.035, pan=-0.3)
+        k += 1
+        continue
     if not half or k % 2 == 0:
         place(drums, kick(), t, 0.72)
         kicks.append(t)
@@ -287,6 +312,22 @@ while beat(k) < groove_end:
     if k % 4 == 0:   # nappe : un accord par mesure
         place(music, pad([n + 12 for n in ch], 4 * spb + 0.3, bright=0.8), t, 0.2, send=0.45)
     k += 1
+
+# Arrêt sur image : impact au gel de l'image, une note par étape, un petit son par élément
+# affiché, puis roulement et montée jusqu'à la reprise du transfert.
+if freeze is not None:
+    place(drums, impact(big=False), freeze, 0.75, send=0.35)
+    place(drums, clap(), freeze, 0.3, send=0.6)
+    place(music, bell(81), freeze, 0.12, send=0.7)
+    for i, t in enumerate(cues.get('zoom_steps', [])):
+        place(music, bell(76 + (0, 3, 5, 7, 10, 12)[i % 6]), t, 0.11, send=0.6)
+    for i, t in enumerate(cues.get('zoom_events', [])):
+        place(music, blip(hz(88 + (0, 5, 7, 12)[i % 4])), t, 0.06, pan=(-0.25, 0.25)[i % 2], send=0.4)
+    for i in range(16):
+        place(drums, snare(), resume - 4 * spb + i * spb / 4, 0.05 + 0.2 * i / 15, send=0.15)
+    place(drums, riser(4 * spb), resume - 4 * spb, 0.3, send=0.2)
+    place(drums, impact(big=False), resume, 0.7, send=0.3)
+    place(drums, clap(), resume, 0.35, send=0.4)
 
 # Roulement juste avant la vérification, puis impact, carillon et passage en majeur.
 for i in range(8):
@@ -326,7 +367,8 @@ mix = drums + music * duck + wet
 # Coupures (« stop-down ») juste avant le flash de fin d'accroche et le carton de fin : le
 # silence fait ressortir l'impact qui tombe pile sur l'image.
 gate = np.ones(N)
-for t, d in ((hook_end, 0.28), (outro, 0.2)):
+stops = [(hook_end, 0.28), (outro, 0.2)] + ([(freeze, 0.22), (resume, 0.12)] if freeze is not None else [])
+for t, d in stops:
     i0, i1 = int((t - d) * SR), int(t * SR) - 1
     r = int(0.015 * SR)
     gate[i0:i0 + r] = np.minimum(gate[i0:i0 + r], np.linspace(1, 0, r))

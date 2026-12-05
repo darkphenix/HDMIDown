@@ -4,6 +4,9 @@
 //!   /frame   dernière image (réduite de moitié, 960×540 pixels RGB bruts)
 //!   /stats   état en JSON (progression, débit, échecs, bruit, état des bandes)
 //!   /map     paquets reçus (un octet par paquet : 0 manquant, 1 reçu)
+//!   /zoom/arm   fige la prochaine image décodée (pour la vidéo, tools/film.js) ;
+//!   /zoom       son détail en JSON (mesures, étalonnage, décisions, erreurs de chaque bande),
+//!   /zoom/frame et l'image elle-même en pleine résolution (largeur, hauteur, puis RGB bruts)
 
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
@@ -16,12 +19,15 @@ pub struct View {
     pub fh: usize,
     pub stats: Value,
     pub map: Vec<u8>,
+    pub zoom_arm: bool,
+    pub zoom: Value,
+    pub zoom_rgb: Vec<u8>,
 }
 
 pub type Shared = Arc<Mutex<View>>;
 
 pub fn serve(port: u16) -> Shared {
-    let v: Shared = Arc::new(Mutex::new(View { frame: vec![], fw: 0, fh: 0, stats: Value::Null, map: vec![] }));
+    let v: Shared = Arc::new(Mutex::new(View { frame: vec![], fw: 0, fh: 0, stats: Value::Null, map: vec![], zoom_arm: false, zoom: Value::Null, zoom_rgb: vec![] }));
     let sv = v.clone();
     let l = match TcpListener::bind(("127.0.0.1", port)) {
         Ok(l) => l,
@@ -48,8 +54,22 @@ pub fn serve(port: u16) -> Shared {
                 }
                 let path = line.split_whitespace().nth(1).unwrap_or("/").split('?').next().unwrap_or("/").to_string();
                 let (ctype, body): (&str, Vec<u8>) = {
-                    let v = sv.lock().unwrap();
+                    let mut v = sv.lock().unwrap();
                     match path.as_str() {
+                        "/zoom/arm" => {
+                            v.zoom_arm = true;
+                            v.zoom = Value::Null;
+                            ("text/plain", b"ok".to_vec())
+                        }
+                        "/zoom" => ("application/json; charset=utf-8", v.zoom.to_string().into_bytes()),
+                        "/zoom/frame" => {
+                            let (w, h) = (v.zoom["w"].as_u64().unwrap_or(0) as u32, v.zoom["h"].as_u64().unwrap_or(0) as u32);
+                            let mut b = Vec::with_capacity(8 + v.zoom_rgb.len());
+                            b.extend(w.to_le_bytes());
+                            b.extend(h.to_le_bytes());
+                            b.extend(&v.zoom_rgb);
+                            ("application/octet-stream", b)
+                        }
                         "/frame" => {
                             let mut b = Vec::with_capacity(8 + v.frame.len());
                             b.extend((v.fw as u32).to_le_bytes());
@@ -254,6 +274,19 @@ h1{font-size:11.5vw;font-weight:800;letter-spacing:-.45vw;line-height:1;margin-t
 #o3{font-size:4.3vw;color:#d6dbe7;margin-top:6vw;line-height:1.4;font-weight:500}
 #o4{display:inline-flex;align-items:center;gap:2vw;margin-top:7vw;padding:2vw 3.4vw;border-radius:6vw;background:#3ddc8422;border:.3vw solid #3ddc8466;color:#b8f5cf;font-size:4vw;font-weight:700}
 #flash{position:absolute;inset:0;z-index:6;background:#fff;opacity:0;pointer-events:none}
+/* Film : arrêt sur image et zoom expliqué (une vraie image figée par le récepteur, /zoom) */
+#zm{position:absolute;inset:0;z-index:4;display:none;overflow:hidden}
+#zc{position:absolute;inset:0;width:100%;height:100%}
+#zh{position:absolute;left:6vw;top:11vw;display:flex;align-items:center;gap:2.4vw}
+#zh b{display:inline-flex;align-items:center;gap:1.4vw;padding:1.3vw 2.8vw;border-radius:5vw;background:#ff3b3b;color:#fff;
+  font-size:3vw;font-weight:800;letter-spacing:.35vw;text-transform:uppercase;box-shadow:0 0 4vw #ff3b3b66}
+#zh span{font-size:3.4vw;color:#d6dbe7;font-weight:600}
+#zt{position:absolute;left:6vw;right:6vw;top:108vw}
+#zn{font-size:8vw;font-weight:850;letter-spacing:-.3vw;line-height:1.05;color:#fff;white-space:nowrap}
+#zx{font-size:4.5vw;line-height:1.36;color:#d6dbe7;margin-top:2.6vw;font-weight:500}
+#zx b{color:#fff}#zx .ok{color:#3ddc84}#zx .ko{color:#ff6b6b}
+#zs{position:absolute;left:6vw;top:104vw;display:flex;gap:1.6vw}
+#zs i{width:6vw;height:1vw;border-radius:1vw;background:#ffffff26}#zs i.on{background:var(--cy)}
 </style></head><body><div id="s">
 <div>
   <div class="kick"><i id="live"></i><span id="kst">Expérience · en attente</span></div>
@@ -286,6 +319,9 @@ h1{font-size:11.5vw;font-weight:800;letter-spacing:-.45vw;line-height:1;margin-t
 <div id="sc"><canvas id="hbg"></canvas><div class="sh"></div>
   <div class="tx" id="ht"><p id="h1"></p><p id="h2"></p><p id="h3"></p></div>
   <div class="tx" id="ot"><div id="o1"></div><div id="o2"></div><div id="o3"></div><div id="o4"></div></div></div>
+<div id="zm"><canvas id="zc"></canvas>
+  <div id="zh"><b>❚❚ Arrêt sur image</b><span>comment le Mac lit l'image</span></div>
+  <div id="zt"><div id="zn"></div><div id="zx"></div></div><div id="zs"></div></div>
 <div id="flash"></div>
 </div>
 <script>
@@ -310,24 +346,15 @@ async function frame() {
   try { applyFrame(new Uint8Array(await (await fetch('/frame')).arrayBuffer())); } catch (e) {}
   setTimeout(frame, 100);
 }
-// Effet de lecture : une ligne balaie l'image capturée ; au-dessus d'elle, les bandes décodées
-// (un paquet chacune) s'allument en vert, les doublons en bleu, les échecs en rouge.
-let stripes = [], scan = 0, reading = false;
-function overlay(st) { stripes = st.stripes || []; reading = st.got > 0 && !st.final; }
-function drawOverlay(dt) {
+// État de chaque bande de l'image (un paquet chacune), en repère sur le bord gauche :
+// vert décodée, bleu doublon, rouge échec.
+let stripes = [];
+function overlay(st) { stripes = st.stripes || []; }
+function drawOverlay() {
   if (ov.width !== 960) { ov.width = 960; ov.height = 540; }
   const c = ov.getContext('2d'), n = stripes.length, hh = n ? 540 / n : 0;
   c.clearRect(0, 0, 960, 540);
-  const COL = ['#3a3f4b', '#3ddc84', '#4c8dff', '#f0524f'], TINT = ['', '#3ddc8424', '#4c8dff22', '#f0524f30'];
-  if (reading) {
-    scan = (scan + dt / 1.1) % 1;
-    const y = scan * 600 - 30;
-    for (let i = 0; i < n; i++) if (TINT[stripes[i]] && (i + 1) * hh < y) { c.fillStyle = TINT[stripes[i]]; c.fillRect(0, i * hh, 960, hh - 1); }
-    const g = c.createLinearGradient(0, y - 140, 0, y);
-    g.addColorStop(0, 'rgba(56,225,255,0)'); g.addColorStop(1, 'rgba(56,225,255,0.38)');
-    c.fillStyle = g; c.fillRect(0, y - 140, 960, 140);
-    c.shadowColor = '#38e1ff'; c.shadowBlur = 18; c.fillStyle = '#eafcff'; c.fillRect(0, y - 2, 960, 4); c.shadowBlur = 0;
-  }
+  const COL = ['#3a3f4b', '#3ddc84', '#4c8dff', '#f0524f'];
   for (let i = 0; i < n; i++) { c.fillStyle = COL[stripes[i]]; c.fillRect(0, i * hh, 9, hh - 1); }
 }
 function spark() {
@@ -392,7 +419,185 @@ function tick(dt) {   // dt en secondes ; le chiffre rejoint sa cible en ~0,3 s
   if (Math.abs(target - shown) < 0.005) shown = target;
   $('rate').textContent = nf(shown, 1);
   spark();
-  drawOverlay(dt);
+  drawOverlay();
+}
+// ---- Film : arrêt sur image, zoom expliqué dans une vraie image figée par le récepteur ----
+// p (tools/film.js) : len (durée), cam (images clés de la caméra, en pixels de l'image),
+// steps (étapes : t0, id, titre, texte), d (mesures du récepteur : bande, préambule,
+// étalonnage, paire, erreur…). 'cap' dans cam = l'image à sa place dans la page.
+const zc = $('zc'), zimg = document.createElement('canvas');
+async function zoomLoad(u) {
+  const b = new Uint8Array(await (await fetch(u)).arrayBuffer()), dv = new DataView(b.buffer);
+  const w = dv.getUint32(0, true), h = dv.getUint32(4, true);
+  zimg.width = w; zimg.height = h;
+  const c = zimg.getContext('2d'), id = c.createImageData(w, h), d = new Uint32Array(id.data.buffer);
+  for (let i = 0; i < w * h; i++) d[i] = 0xFF000000 | (b[10 + 3 * i] << 16) | (b[9 + 3 * i] << 8) | b[8 + 3 * i];
+  c.putImageData(id, 0, 0);
+}
+const ease = (u) => u <= 0 ? 0 : u >= 1 ? 1 : u * u * (3 - 2 * u);
+const c01 = (u) => Math.max(0, Math.min(1, u));
+const lerp = (a, b, u) => a + (b - a) * u;
+function camAt(keys, t, cap) {
+  const K = keys.map(k => k.cap ? {t: k.t, cx: 960, cy: 540, s: cap.width / 1920, ax: cap.left + cap.width / 2, ay: cap.top + cap.height / 2} : k);
+  if (t <= K[0].t) return K[0];
+  for (let i = 0; i + 1 < K.length; i++) {
+    const a = K[i], b = K[i + 1];
+    if (t > b.t) continue;
+    const u = ease((t - a.t) / Math.max(1e-6, b.t - a.t)), s = Math.exp(lerp(Math.log(a.s), Math.log(b.s), u));
+    // Le centre suit l'échelle (et non le temps) : la cible reste à l'écran pendant le zoom.
+    const w = Math.abs(Math.log(b.s / a.s)) > 0.05 ? (1 / a.s - 1 / s) / (1 / a.s - 1 / b.s) : u;
+    return {cx: lerp(a.cx, b.cx, w), cy: lerp(a.cy, b.cy, w), s, ax: lerp(a.ax, b.ax, u), ay: lerp(a.ay, b.ay, u)};
+  }
+  return K[K.length - 1];
+}
+const FONT = '-apple-system,"SF Pro Display",system-ui,sans-serif';
+// Étiquette : lignes [texte, taille, graisse, couleur], ancrée en (x, y) selon align ('l', 'r', 'c').
+function tag(c, x, y, lines, align, a, border) {
+  if (a <= 0) return;
+  c.save(); c.globalAlpha = a;
+  let w = 0, h = 0;
+  for (const [t, sz, wt] of lines) { c.font = `${wt} ${sz}px ${FONT}`; w = Math.max(w, c.measureText(t).width); h += sz * 1.22; }
+  const pad = 22, bw = w + 2 * pad, bh = h + 2 * pad - 6;
+  const bx = align === 'r' ? x - bw : align === 'c' ? x - bw / 2 : x;
+  const by = y - bh / 2 + (1 - a) * 18;
+  c.fillStyle = 'rgba(8,10,18,0.9)'; c.beginPath(); c.roundRect(bx, by, bw, bh, 18); c.fill();
+  c.strokeStyle = border || 'rgba(255,255,255,0.16)'; c.lineWidth = 3; c.stroke();
+  let yy = by + pad;
+  for (const [t, sz, wt, col] of lines) {
+    c.font = `${wt} ${sz}px ${FONT}`; c.fillStyle = col || '#fff'; c.textBaseline = 'top';
+    c.textAlign = align === 'r' ? 'right' : align === 'c' ? 'center' : 'left';
+    c.fillText(t, align === 'r' ? bx + bw - pad : align === 'c' ? bx + bw / 2 : bx + pad, yy); yy += sz * 1.22;
+  }
+  c.restore();
+}
+let zStep = -1;
+function zoomScene(t, p) {
+  const W = 1080, H = 1920, d = p.d;
+  $('zm').style.display = 'block';
+  if (zc.width !== W) { zc.width = W; zc.height = H; }
+  const c = zc.getContext('2d'), cap = $('cap').getBoundingClientRect();
+  const {cx, cy, s, ax, ay} = camAt(p.cam, t, cap);
+  const X = (x) => ax + (x - cx) * s, Y = (y) => ay + (y - cy) * s;
+  const A = Math.min(c01(t / 0.45), c01((p.len - t) / 0.45));
+  let si = 0; while (si + 1 < p.steps.length && t >= p.steps[si + 1].t0) si++;
+  const st = p.steps[si], lt = t - st.t0, id = st.id;
+  c.clearRect(0, 0, W, H);
+  c.fillStyle = `rgba(5,6,10,${0.95 * A})`; c.fillRect(0, 0, W, H);
+  // L'image (pixels nets dès qu'ils sont agrandis), avec la grille des pixels quand ils sont gros.
+  const x0 = Math.max(0, Math.floor(cx - ax / s)), x1 = Math.min(d.w, Math.ceil(cx + (W - ax) / s));
+  const y0 = Math.max(0, Math.floor(cy - ay / s)), y1 = Math.min(d.h, Math.ceil(cy + (H - ay) / s));
+  c.save();
+  c.beginPath(); c.roundRect(X(0), Y(0), d.w * s, d.h * s, 28 * c01(2 - s)); c.clip();
+  if (x1 > x0 && y1 > y0) {
+    c.imageSmoothingEnabled = s < 1; c.imageSmoothingQuality = 'high';
+    c.drawImage(zimg, x0, y0, x1 - x0, y1 - y0, X(x0), Y(y0), (x1 - x0) * s, (y1 - y0) * s);
+  }
+  const ga = c01((s - 25) / 30) * 0.6;
+  if (ga > 0) {
+    c.strokeStyle = `rgba(5,6,10,${ga})`; c.lineWidth = 3; c.beginPath();
+    for (let x = x0; x <= x1; x++) { c.moveTo(X(x), Y(y0)); c.lineTo(X(x), Y(y1)); }
+    for (let y = y0; y <= y1; y++) { c.moveTo(X(x0), Y(y)); c.lineTo(X(x1), Y(y)); }
+    c.stroke();
+  }
+  // Bandes : lignes de séparation, la bande expliquée en vert.
+  const nLines = id === 'bandes' ? Math.floor(d.bands * c01((lt - 0.35) / 0.8)) : id === 'debit' ? d.bands : 0;
+  const la = id === 'debit' ? c01(lt / 0.6) * c01((p.len - 1.1 - t) / 0.4) : 1;
+  if (nLines > 0 && la > 0) {
+    c.strokeStyle = `rgba(255,255,255,${0.35 * la})`; c.lineWidth = 2; c.beginPath();
+    for (let i = 1; i < Math.min(nLines, d.bands); i++) { const y = Y(i * d.r); c.moveTo(X(0), y); c.lineTo(X(d.w), y); }
+    c.stroke();
+  }
+  const ha = id === 'bandes' ? c01((lt - 1.25) / 0.3) : id === 'regle' ? 1 : id === 'debit' ? c01(1 - lt / 0.6) : 0.7;
+  if (ha > 0 && id !== 'paire' && id !== 'erreur') {
+    c.fillStyle = `rgba(61,220,132,${0.22 * ha})`; c.fillRect(X(0), Y(d.y0), d.w * s, d.r * s);
+    c.strokeStyle = `rgba(61,220,132,${ha})`; c.lineWidth = 4; c.strokeRect(X(0), Y(d.y0), d.w * s, d.r * s);
+  }
+  c.restore();
+  if (id === 'bandes') {
+    const yb = Y(d.y0);
+    tag(c, X(d.w) - 6, yb - 50, [[`bande ${d.band + 1} sur ${d.bands}`, 34, 800, '#3ddc84'], [`= paquet n° ${d.indexTxt}`, 30, 600, '#fff']], 'r', c01((lt - 1.45) / 0.3));
+  }
+  if (id === 'regle') {
+    // Le préambule (motif connu) au début de la bande, puis ses mesures et la droite d'étalonnage.
+    const pa = c01((lt - 0.9) / 0.3);
+    c.save(); c.strokeStyle = `rgba(56,225,255,${pa})`; c.lineWidth = 5; c.shadowColor = '#38e1ff'; c.shadowBlur = 16 * pa;
+    c.strokeRect(X(d.m), Y(d.y0), d.pre.length * s, s); c.restore();
+    tag(c, X(d.m + d.pre.length / 2), Y(d.y0) - 64, [['motif connu : ' + d.pre.length + ' pixels', 32, 700, '#38e1ff']], 'c', pa);
+    const ca = c01((lt - 1.3) / 0.35);
+    if (ca > 0) {
+      const px0 = 60, px1 = 1020, py0 = 720, py1 = 1050;
+      c.save(); c.globalAlpha = ca;
+      c.fillStyle = 'rgba(8,10,18,0.92)'; c.beginPath(); c.roundRect(px0, py0, px1 - px0, py1 - py0, 24); c.fill();
+      c.strokeStyle = 'rgba(56,225,255,0.35)'; c.lineWidth = 3; c.stroke();
+      const gx0 = px0 + 40, gx1 = px1 - 30, gy0 = py0 + 118, gy1 = py1 - 30;
+      const GX = (i) => gx0 + (gx1 - gx0) * i / (d.pre.length - 1), GY = (v) => gy1 - (gy1 - gy0) * v / 255;
+      c.font = `700 28px ${FONT}`; c.fillStyle = '#fff'; c.textBaseline = 'top'; c.textAlign = 'left';
+      c.fillText('Luminosité mesurée de ces 128 pixels', px0 + 30, py0 + 24);
+      c.strokeStyle = 'rgba(255,255,255,0.1)'; c.lineWidth = 2;
+      for (const v of [0, 128, 255]) { c.beginPath(); c.moveTo(gx0, GY(v)); c.lineTo(gx1, GY(v)); c.stroke(); }
+      const nd = Math.floor(d.pre.length * c01((lt - 1.5) / 1.1));
+      c.fillStyle = '#fff';
+      for (let i = 0; i < nd; i++) { c.beginPath(); c.arc(GX(i), GY(d.pre[i]), 5, 0, 7); c.fill(); }
+      const fa = c01((lt - 2.75) / 0.35);
+      if (fa > 0) {
+        c.strokeStyle = `rgba(56,225,255,${fa})`; c.lineWidth = 4;
+        for (let r = 0; r * d.ly < d.pre.length; r++) {
+          c.beginPath(); c.moveTo(GX(r * d.ly), GY(d.fit[1])); c.lineTo(GX(r * d.ly + d.ly - 1), GY(d.fit[0] * (d.ly - 1) + d.fit[1])); c.stroke();
+        }
+        c.globalAlpha = ca * fa; c.font = `700 28px ${FONT}`; c.fillStyle = '#38e1ff'; c.textAlign = 'left';
+        c.fillText(`règle\u00a0: niveau 0 = ${nf(d.fit[1], 0)} … niveau ${d.ly - 1} = ${nf(d.fit[0] * (d.ly - 1) + d.fit[1], 0)}, un niveau tous les ${nf(d.fit[0], 1)}`, px0 + 30, py0 + 62);
+      }
+      c.restore();
+    }
+  }
+  if (id === 'paire') {
+    const q = d.pair, a1 = c01((lt - 1.3) / 0.3), a2 = c01((lt - 1.9) / 0.3), a3 = c01((lt - 2.6) / 0.3), a4 = c01((lt - 3.4) / 0.35);
+    const sq = (x, col, a) => { if (a <= 0) return; c.save(); c.globalAlpha = a; c.strokeStyle = col; c.lineWidth = 7; c.shadowColor = col; c.shadowBlur = 18; c.strokeRect(X(x) + 3, Y(q.y) + 3, s - 6, s - 6); c.restore(); };
+    sq(q.x, '#38e1ff', c01((lt - 1.1) / 0.3)); sq(q.x + 1, '#ff4fd8', c01((lt - 1.1) / 0.3));
+    const yc = Y(q.y + 0.5);
+    tag(c, X(q.x) - 34, yc, [['pixel 1', 26, 600, '#8d95aa'], [`mesuré ${q.m[0]}`, 34, 700], [`→ niveau ${q.d[0]}`, 38, 800, '#38e1ff'], [q.b[2], 34, 700, '#38e1ff']], 'r', a1);
+    tag(c, X(q.x + 2) + 34, yc, [['pixel 2', 26, 600, '#8d95aa'], [`mesuré ${q.m[1]}`, 34, 700], [`→ niveau ${q.d[1]}`, 38, 800, '#ff4fd8'], [q.b[1], 34, 700, '#ff4fd8']], 'l', a2);
+    tag(c, X(q.x + 1), Y(q.y + 1) + 95, [['couleur commune', 26, 600, '#8d95aa'], [`nuance ${q.s[0]} sur ${q.s[1]} → ${q.b[0]}`, 34, 800, '#ffd166']], 'c', a3);
+    if (a4 > 0) {
+      c.save(); c.globalAlpha = a4; c.textAlign = 'center'; c.textBaseline = 'top';
+      const yb = Y(q.y + 1) + 210 + (1 - a4) * 20, parts = [[q.b[0], '#ffd166'], [q.b[1], '#ff4fd8'], [q.b[2], '#38e1ff']];
+      c.font = `800 60px ui-monospace,"SF Mono",Menlo,monospace`;
+      const ws = parts.map(([t]) => c.measureText(t).width), gap = 26, tot = ws.reduce((a, b) => a + b) + gap * 2;
+      let x = W / 2 - tot / 2;
+      c.fillStyle = 'rgba(8,10,18,0.9)'; c.beginPath(); c.roundRect(x - 34, yb - 26, tot + 68, 170, 22); c.fill();
+      parts.forEach(([t, col], i) => { c.fillStyle = col; c.textAlign = 'left'; c.fillText(t, x, yb); x += ws[i] + gap; });
+      c.font = `800 40px ${FONT}`; c.fillStyle = '#fff'; c.textAlign = 'center'; c.fillText('= 18 bits du fichier', W / 2, yb + 82);
+      c.restore();
+    }
+  }
+  if (id === 'erreur' && d.err) {
+    const e = d.err, a1 = c01((lt - 1.5) / 0.3), a2 = c01((lt - 2.4) / 0.3), a3 = c01((lt - 3.3) / 0.3);
+    const col = a3 > 0.5 ? '#3ddc84' : '#ff5a5a';
+    if (a1 > 0) { c.save(); c.globalAlpha = a1; c.strokeStyle = col; c.lineWidth = 8; c.shadowColor = col; c.shadowBlur = 22; c.strokeRect(X(e.x) + 4, Y(e.y) + 4, s - 8, s - 8); c.restore(); }
+    const yc = Y(e.y + 0.5);
+    const lv = [[e.dec, e.v0], [e.tru, e.v1]].sort((u, v) => u[1] - v[1]).map(([n, v]) => [`niveau ${n} = ${nf(v, 0)}`, 30, 600, '#8d95aa']);
+    tag(c, X(e.x + 1) + 34, yc - 40, [[`mesuré ${e.m}`, 36, 700], ...lv, [`→ lu ${e.dec} ✗`, 40, 800, '#ff5a5a']], 'l', a1, '#ff5a5a88');
+    tag(c, X(e.x) - 34, yc - 40, [['envoyé par le PC', 28, 600, '#8d95aa'], [`niveau ${e.tru}`, 40, 800, '#fff']], 'r', a2);
+    tag(c, X(e.x + 0.5), Y(e.y + 1) + 150, [['réparé par le code correcteur ✓', 36, 800, '#3ddc84'], [`${d.corrected} octets réparés dans ce paquet`, 28, 600, '#b8f5cf']], 'c', a3, '#3ddc8488');
+  }
+  // Fond des textes (lisibles même sur l'image agrandie).
+  const g = c.createLinearGradient(0, 1000, 0, 1100);
+  g.addColorStop(0, 'rgba(5,6,10,0)'); g.addColorStop(1, `rgba(5,6,10,${0.92 * A})`);
+  c.fillStyle = g; c.fillRect(0, 1000, W, 100); c.fillStyle = `rgba(5,6,10,${0.92 * A})`; c.fillRect(0, 1100, W, H - 1100);
+  const g2 = c.createLinearGradient(0, 0, 0, 260);
+  g2.addColorStop(0, `rgba(5,6,10,${0.85 * A})`); g2.addColorStop(1, 'rgba(5,6,10,0)');
+  c.fillStyle = g2; c.fillRect(0, 0, W, 260);
+  // Titres (HTML).
+  // Les textes partent avant l'image : pendant le fondu de sortie, seule l'image disparaît.
+  const hA = Math.min(c01((t - 0.25) / 0.3), c01((p.len - 0.55 - t) / 0.3));
+  $('zh').style.opacity = hA; $('zs').style.opacity = hA;
+  if (si !== zStep) {
+    zStep = si; $('zn').innerHTML = st.title; $('zx').innerHTML = st.text;
+    $('zs').innerHTML = p.steps.map((x, i) => `<i class="${i <= si ? 'on' : ''}"></i>`).join('');
+  }
+  const next = si + 1 < p.steps.length ? p.steps[si + 1].t0 : p.len - 0.55;
+  const ta = Math.min(c01((lt - 0.15) / 0.4), c01((next - t) / 0.25), hA);
+  $('zt').style.opacity = ta; $('zt').style.transform = `translateY(${(1 - c01((lt - 0.15) / 0.4)) * 4}vw)`;
 }
 if (REPLAY) {
   const vt = new WeakMap();
@@ -408,11 +613,15 @@ if (REPLAY) {
       for (let i = 0; i < w * h; i++) d[i] = 0xFF000000 | (b[10 + 3 * i] << 16) | (b[9 + 3 * i] << 8) | b[8 + 3 * i];
       c.putImageData(id, 0, 0);
     },
-    // Scène : 'live' (le démonstrateur), 'hook' (accroche tapée à la machine), 'outro'.
+    // Scène : 'live' (le démonstrateur), 'hook' (accroche tapée à la machine), 'zoom' (arrêt
+    // sur image expliqué, voir zoomScene), 'outro'.
     // p : plan (textes et instants, voir tools/film.js), t : secondes depuis le début de la scène.
+    zoomLoad,
     scene(name, t, p) {
       const sc = $('sc'), fl = $('flash');
-      fl.style.opacity = p && p.flash ? Math.max(0, 1 - Math.abs(t - p.flash) / 0.12) * 0.9 : 0;
+      fl.style.opacity = p && p.flash != null ? Math.max(0, 1 - Math.abs(t - p.flash) / 0.12) * (p.flashA || 0.9) : 0;
+      if (name !== 'zoom') $('zm').style.display = 'none';
+      if (name === 'zoom') { sc.style.display = 'none'; zoomScene(t, p); return; }
       if (name === 'live') { sc.style.display = 'none'; return; }
       sc.style.display = 'block';
       $('hbg').style.transform = `translate(-50%,-50%) scale(${1 + 0.02 * t})`;

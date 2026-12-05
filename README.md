@@ -6,8 +6,9 @@ passer au PC B (un Mac), qui relit ces images et reconstitue le fichier à l'oct
 
 [![Aperçu de la vidéo de démonstration](demo/apercu.jpg)](demo/hdmidown-insta.mp4)
 
-▶ [Vidéo de démonstration](demo/hdmidown-insta.mp4) (22 s, format vertical) : un vrai
-transfert de 210 Mo en 9,3 s.
+▶ [Vidéo de démonstration](demo/hdmidown-insta.mp4) (45 s, format vertical) : un vrai
+transfert de 210 Mo en 9,3 s, avec un arrêt sur image qui zoome jusqu'aux pixels pour
+montrer comment le Mac lit l'image.
 
 *In English: HDMIDown moves a file from a Windows PC (PC A) to a Mac (PC B) through an
 HDMI cable and a cheap USB 2.0 capture card, at 22.5 MB/s. PC A renders the file as
@@ -357,29 +358,43 @@ les essais suivants.
 ## Démonstrateur et vidéo
 
 `http://127.0.0.1:8790/insta` : une page verticale 9:16 pour les réseaux : capture
-réelle en couleur avec un **effet de lecture** (une ligne balaie l'image ; au-dessus
-d'elle, les bandes décodées s'allument en vert), débit animé, progression, courbe de
-débit, chaîne PC → HDMI → carte → Mac, bandeau « Fichier identique au bit près » à
-la fin.
+réelle en couleur (l'état de chaque bande en repère sur le bord gauche), débit animé,
+progression, courbe de débit, chaîne PC → HDMI → carte → Mac, bandeau « Fichier
+identique au bit près » à la fin.
+
+**Arrêt sur image.** Pendant un transfert filmé, `tools/film.js` demande au récepteur de
+figer une image (`/zoom/arm`) : il la garde en pleine résolution (`/zoom/frame`) avec le
+détail de ses calculs pour chaque bande (`/zoom`) : préambule mesuré et droite
+d'étalonnage, premières paires (mesures, niveaux décidés, symboles émis), décisions
+fausses avant correction, numéro du paquet, octets réparés. Le film s'arrête sur cette
+image et zoome dedans, en 5 étapes : les 45 bandes, la règle de chaque bande (le
+préambule et sa courbe), 2 pixels = 18 bits (valeurs mesurées, niveaux, bits), une vraie
+erreur de lecture réparée par Reed-Solomon, puis le débit ; le transfert reprend ensuite.
+Tous les chiffres affichés sont ceux du récepteur pour cette image.
 
 ```bash
 ./hdmidown get 'C:\…\fichier' --film demo/film.mp4                  # transfert filmé
 node tools/film.js demo/film.mp4 --rejouer demo/film.enr            # refaire le montage
 node tools/film.js demo/film.mp4 --rejouer demo/film.enr --son-seul # ne refaire que la musique
+node tools/film.js demo/film.mp4 --rejouer demo/film.enr --apercu 12,20  # quelques images seulement
+node tools/film.js demo/film.mp4 --rejouer demo/film.enr --sans-zoom # sans l'arrêt sur image
 ```
 
 `tools/film.js` enregistre `/stats` et `/frame` toutes les 100 ms pendant le transfert
 (gardés dans `<vidéo>.enr/`), puis **rejoue la page image par image** dans Chrome sans
 fenêtre : à chaque 1/30 s, l'état enregistré, les animations avancées d'autant, une
 photo. La vidéo est fluide quelle que soit la vitesse de Chrome. Montage : accroche
-tapée à la machine (~4 s, sur fond de vraie capture) → transfert → carton de fin
-(~4 s), en 1080×1920, H.264, 30 i/s, ~22 s pour 200 Mo.
+tapée à la machine (~4 s, sur fond de vraie capture) → début du transfert → arrêt sur
+image expliqué (~23 s) → fin du transfert → carton de fin (~4 s), en 1080×1920, H.264,
+30 i/s, ~45 s pour 200 Mo.
 
 `tools/musique.py` **synthétise une musique originale** (numpy seul, sans échantillon)
 calée sur les instants du film : nappe et battement étouffé pendant l'accroche, montée,
 coupure puis impact au flash, roulement jusqu'au premier paquet, groove électro en la
 mineur dont le tempo (~124 BPM) est choisi pour que « fichier vérifié » tombe pile sur
-une mesure, impact et passage en do majeur à la fin. Mixée à −14 LUFS, crêtes sous
+une mesure ; à l'arrêt sur image, coupure et impact, puis nappe, pulsation sourde et une
+note par étape (l'arrêt dure un nombre entier de mesures), montée et reprise du groove ;
+impact et passage en do majeur à la fin. Mixée à −14 LUFS, crêtes sous
 −1 dBTP (norme des réseaux).
 
 ## Pistes essayées sans gain
